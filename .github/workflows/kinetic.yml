@@ -61,7 +61,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MIN_CHANGE_PCT: "16"      # 🚀 mover alert threshold (2026-12-03: 16%)
-          MAX_PRICE: ${{ vars.MAX_PRICE }}
+          MAX_PRICE: "10"           # price cap for both alerts (2026-12-03: $10)
           MIN_VOLUME: ${{ vars.MIN_VOLUME }}
           INCLUDE_OTC: ${{ vars.INCLUDE_OTC }}
           USE_FORMING_BAR: ${{ vars.USE_FORMING_BAR }}
