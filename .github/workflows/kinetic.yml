@@ -60,14 +60,14 @@ jobs:
           UNTIL_ET: ${{ inputs.until_et }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          MIN_CHANGE_PCT: ${{ vars.MIN_CHANGE_PCT }}
+          MIN_CHANGE_PCT: "16"      # 🚀 mover alert threshold (2026-12-03: 16%)
           MAX_PRICE: ${{ vars.MAX_PRICE }}
           MIN_VOLUME: ${{ vars.MIN_VOLUME }}
           INCLUDE_OTC: ${{ vars.INCLUDE_OTC }}
           USE_FORMING_BAR: ${{ vars.USE_FORMING_BAR }}
-          # paused on 2026-11-20: only the previous-day-high alert (PDH_ALERTS) is on. To bring one back, change its "0" to "1".
+          # paused on 2026-11-20; 🚀 mover alert back on 2026-12-03. To bring one back, change its "0" to "1".
           PDH_ALERTS: "1"
-          MOVER_ALERTS: "0"
+          MOVER_ALERTS: "1"
           KINETIC_ALERTS: "0"
           R2_ALERTS: "0"
           CUSTOM_ALERTS: "0"
