@@ -69,7 +69,7 @@ CUSTOM_MSG_MAX_AGE_SEC = env("CUSTOM_MSG_MAX_AGE_SEC", 10800, int)  # ignore cha
 PDH_ALERTS = env("PDH_ALERTS", 1, int)            # alert: up >= PDH_MIN_CHANGE, price above yesterday's high, yesterday's Pivot near that high
 PDH_MIN_CHANGE = env("PDH_MIN_CHANGE", 16.0, float)   # day % change for the candidate list
 PDH_PIVOT_NEAR_PCT = env("PDH_PIVOT_NEAR_PCT", 10.0, float)  # "near" = yesterday's Pivot is within this % of yesterday's high
-MIN_AVG_VOL = env("MIN_AVG_VOL", 150_000, int)    # pre/post-market universe: 3-month avg volume floor
+MIN_AVG_VOL = env("MIN_AVG_VOL", 0, int)    # pre/post-market universe: 3-month avg volume floor (0 = none, 2026-12-03)
 MIN_EXT_VOLUME = env("MIN_EXT_VOLUME", 50_000, int)  # pre-market volume floor (only if Yahoo reports it)
 MIN_BARS = 60
 PERIOD = "58d"  # Yahoo caps 30m data at 60 days
@@ -245,12 +245,13 @@ def load_universe():
     conds = [
         EquityQuery("eq", ["region", "us"]),
         EquityQuery("lt", ["intradayprice", MAX_PRICE * 2]),  # a $2.5 stock can be a $5 stock by +100%
-        EquityQuery("gte", ["avgdailyvol3m", MIN_AVG_VOL]),
     ]
+    if MIN_AVG_VOL > 0:
+        conds.append(EquityQuery("gte", ["avgdailyvol3m", MIN_AVG_VOL]))
     if not INCLUDE_OTC:
         conds.append(EquityQuery("is-in", ["exchange", "NMS", "NCM", "NGM", "NYQ", "ASE", "BTS"]))
     q, syms = EquityQuery("and", conds), []
-    for off in range(0, 3000, 250):  # up to 3000 symbols (about 2300 at MAX_PRICE $10)
+    for off in range(0, 7000, 250):  # up to 7000 symbols (about 4600 at MAX_PRICE $10 with no volume floor)
         res = yf.screen(q, offset=off, size=250, sortField="avgdailyvol3m", sortAsc=False)
         rows = res.get("quotes", [])
         syms += [r["symbol"] for r in rows if r.get("quoteType", "EQUITY") == "EQUITY"]
