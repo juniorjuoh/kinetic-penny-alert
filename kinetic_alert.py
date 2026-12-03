@@ -250,7 +250,7 @@ def load_universe():
     if not INCLUDE_OTC:
         conds.append(EquityQuery("is-in", ["exchange", "NMS", "NCM", "NGM", "NYQ", "ASE", "BTS"]))
     q, syms = EquityQuery("and", conds), []
-    for off in range(0, 2000, 250):
+    for off in range(0, 3000, 250):  # up to 3000 symbols (about 2300 at MAX_PRICE $10)
         res = yf.screen(q, offset=off, size=250, sortField="avgdailyvol3m", sortAsc=False)
         rows = res.get("quotes", [])
         syms += [r["symbol"] for r in rows if r.get("quoteType", "EQUITY") == "EQUITY"]
