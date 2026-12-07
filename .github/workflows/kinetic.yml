@@ -2,21 +2,24 @@ name: kinetic-alert
 
 on:
   schedule:
-    # Safety starters only: a day is three jobs that start each other (pre-market -> 09:20 ET, regular -> 14:30 ET,
-    # after-hours -> 20:00 ET).  A job started here picks the right phase by itself (--until-et auto), and if a job is
-    # already running this one just waits in the queue and replaces whatever was waiting.
-    # Off-peak minutes (not :00/:30, GitHub delays those a lot); the script waits for the pre-market open (up to 150 min ahead).
+    # Safety starters only: from Sunday 21:00 ET to Friday 20:00 ET (Nasdaq 23/5) the jobs start each other
+    # (overnight -> 04:00 ET, pre-market -> 09:20, regular -> 14:30, after-hours -> 20:00).  A job started here picks the
+    # right phase by itself (--until-et auto), and if a job is already running this one just waits in the queue.
+    # Off-peak minutes (not :00/:30, GitHub delays those a lot); the script waits for the open (up to 150 min ahead).
+    - cron: "17 0 * * 1"         # week open (Sunday 21:00 ET = Monday 01:00 UTC summer / 02:00 UTC winter)
+    - cron: "37 1 * * 1"         # second try for the week open
+    - cron: "17 2 * * 1-5"       # overnight
     - cron: "17 7 * * 1-5"
     - cron: "47 12 * * 1-5"
     - cron: "47 17 * * 1-5"
-    - cron: "17 23 * * 1-5"      # winter-time tail (after-hours until 20:00 EST); exits at once in summer
+    - cron: "17 23 * * 1-5"
   workflow_dispatch:
     inputs:
       max_minutes:
         description: "Max run time in minutes (GitHub stops a job at 360; use 3 for a quick test)"
         default: "350"
       until_et:
-        description: "Stop at this ET time HH:MM (empty = end of the current phase: 09:20 / 14:30 / 20:00)"
+        description: "Stop at this ET time HH:MM (empty = end of the current phase: 04:00 / 09:20 / 14:30 / 20:00)"
         default: ""
       always:
         description: "Run even when the US market is closed (for testing)"
