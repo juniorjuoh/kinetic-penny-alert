@@ -12,7 +12,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -52,7 +52,7 @@ MIN_CHANGE = env("MIN_CHANGE_PCT", 20.0, float)   # day % change to enter the wa
 MAX_PRICE = env("MAX_PRICE", 5.0, float)          # "penny" = below this price
 MIN_VOLUME = env("MIN_VOLUME", 500_000, int)      # day volume filter (kills illiquid junk)
 INCLUDE_OTC = env("INCLUDE_OTC", 0, int)
-MAX_WATCH = env("MAX_WATCH", 60, int)
+MAX_WATCH = env("MAX_WATCH", 150, int)            # 🚀 alerts per trading day (overnight included)
 POLL = env("POLL_SECONDS", 60, int)
 USE_FORMING_BAR = env("USE_FORMING_BAR", 1, int)  # 1 = alert intrabar (live), 0 = only on bar close
 FLIP_LOOKBACK = env("FLIP_LOOKBACK_BARS", 2, int)  # also catch flips within the last N bars
@@ -224,13 +224,22 @@ def screen_movers(min_change=None):
 
 
 def market_phase():
-    """pre 04:00-09:30 ET, regular 09:30-16:00, post 16:00-20:00 (override with FORCE_PHASE for testing)."""
+    """overnight 20:00-04:00 ET (trading from 21:00), pre 04:00-09:30, regular 09:30-16:00, post 16:00-20:00
+    (override with FORCE_PHASE for testing)."""
     forced = os.environ.get("FORCE_PHASE")
-    if forced in ("pre", "regular", "post"):
+    if forced in ("overnight", "pre", "regular", "post"):
         return forced
     t = datetime.now(ET)
     m = t.hour * 60 + t.minute
+    if m >= 1200 or m < 240:
+        return "overnight"
     return "pre" if m < 570 else ("regular" if m < 960 else "post")
+
+
+def trading_date(t=None):
+    """The trading day a moment belongs to.  It starts at 20:00 ET of the evening before (Nasdaq 23/5):
+    Sunday 21:00 ET is already Monday's session."""
+    return ((t or datetime.now(ET)) + timedelta(hours=4)).date()
 
 
 _universe = {"t": 0.0, "syms": []}
@@ -265,7 +274,7 @@ def load_universe():
 _yf_data = None
 
 
-def batch_quotes(symbols):
+def batch_quotes(symbols, overnight=False):
     global _yf_data
     from yfinance.data import YfData
 
@@ -273,21 +282,37 @@ def batch_quotes(symbols):
         _yf_data = YfData()  # handles Yahoo cookie + crumb
     out = []
     for i in range(0, len(symbols), 150):
-        r = _yf_data.get(QUOTE_URL, params={"symbols": ",".join(symbols[i : i + 150]), "formatted": "false"})
+        params = {"symbols": ",".join(symbols[i : i + 150]), "formatted": "false"}
+        if overnight:
+            params["overnightPrice"] = "true"  # without it Yahoo leaves the overnight fields out
+        r = _yf_data.get(QUOTE_URL, params=params)
         out += r.json().get("quoteResponse", {}).get("result", [])
     return out
 
 
 def extended_movers(phase, min_change=None):
-    """Pre-market / after-hours movers: % change vs the previous regular close."""
+    """Overnight / pre-market / after-hours movers: % change vs the last regular close."""
     floor = MIN_CHANGE if min_change is None else min_change
     out = []
-    for q in batch_quotes(load_universe()):
+    today = trading_date()
+    n_night = 0
+    for q in batch_quotes(load_universe(), overnight=phase == "overnight"):
         sym = q.get("symbol", "")
         if not sym or "-" in sym or "=" in sym or (len(sym) == 5 and sym[-1] in "WRU"):
             continue
         reg = q.get("regularMarketChangePercent") or 0.0
-        if phase == "pre":
+        ts = None
+        if phase == "overnight":
+            # Yahoo has no overnight volume and no overnight 1-minute bars: only the last price and its time
+            price, chg, vol = q.get("overnightMarketPrice"), q.get("overnightMarketChangePercent"), None
+            stamp = q.get("overnightMarketTime")
+            if not stamp:
+                continue
+            ts = datetime.fromtimestamp(stamp, ET)
+            if trading_date(ts) != today:     # left over from an earlier night
+                continue
+            n_night += 1
+        elif phase == "pre":
             price, chg, vol = q.get("preMarketPrice"), q.get("preMarketChangePercent"), q.get("preMarketVolume")
             if vol is not None and vol < MIN_EXT_VOLUME:
                 continue
@@ -298,18 +323,23 @@ def extended_movers(phase, min_change=None):
                 continue
         if price is None or chg is None or chg < floor or price >= MAX_PRICE:
             continue
-        out.append({"sym": sym, "name": q.get("shortName") or q.get("longName") or "", "price": price, "chg": chg, "vol": vol})
+        row = {"sym": sym, "name": q.get("shortName") or q.get("longName") or "", "price": price, "chg": chg, "vol": vol}
+        if ts:
+            row["ts"] = ts.isoformat()
+        out.append(row)
+    if phase == "overnight":
+        log(f"overnight quotes: {n_night} symbols traded tonight, movers {len(out)}")
     return out
 
 
 def find_movers(min_change=None):
-    """Regular hours: screener. Pre-market: extended quotes. After-hours: both, merged by symbol."""
+    """Regular hours: screener. Overnight and pre-market: extended quotes. After-hours: both, merged by symbol."""
     phase = market_phase()
     found = {}
     if phase in ("regular", "post"):
         for m in screen_movers(min_change):
             found[m["sym"]] = m
-    if phase in ("pre", "post"):
+    if phase in ("overnight", "pre", "post"):
         try:
             for m in extended_movers(phase, min_change):
                 if m["sym"] not in found or (m["chg"] or 0) > (found[m["sym"]]["chg"] or 0):
@@ -365,7 +395,7 @@ def link(sym):
 
 # ---------------------------------------------------------------- state
 def load_state():
-    today = datetime.now(ET).strftime("%Y-%m-%d")
+    today = trading_date().isoformat()
     carry = {}
     if STATE_FILE.exists():
         try:
@@ -383,45 +413,53 @@ def save_state(s):
     STATE_FILE.write_text(json.dumps(s, ensure_ascii=False), encoding="utf-8")
 
 
-def session_open():
-    t = datetime.now(ET)
-    return t.weekday() < 5 and 4 <= t.hour < 20
+def session_open(t=None):
+    """Nasdaq 23/5: Sunday 21:00 ET to Friday 20:00 ET, closed 20:00-21:00 every evening."""
+    t = t or datetime.now(ET)
+    return t.hour != 20 and trading_date(t).weekday() < 5
 
 
-# A day is run as three back-to-back jobs.  Each job stops at one of these ET clock times and then starts the next one:
-#   pre-market job -> 09:20 ET (23:20 KST in winter) | regular-session job -> 14:30 ET (04:30 KST) | after-hours job -> 20:00 ET (10:00 KST)
-PHASE_ENDS = ["09:20", "14:30", "20:00"]
+# The week is run as back-to-back jobs.  Each job stops at the next of these ET clock times and then starts the next one:
+#   overnight -> 04:00 ET (18:00 KST in winter) | pre-market -> 09:20 (23:20) | regular -> 14:30 (04:30) | after-hours -> 20:00 (10:00)
+PHASE_ENDS = ["04:00", "09:20", "14:30", "20:00"]
 UNTIL_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+WAIT_MAX_SEC = 150 * 60  # a job waits for the open at most this long
 
 
 def resolve_until(arg, now):
-    """--until-et value -> the 'HH:MM' (ET) this job stops at, or None.  'auto' = the first phase end after now."""
+    """--until-et value -> the 'HH:MM' (ET) this job stops at, or None.
+    'auto' = the first phase end after now (after the next open, if the market is closed now)."""
     if not arg:
         return None
     if UNTIL_RE.match(arg):
         return arg
-    cur = now.strftime("%H:%M")
-    return next((p for p in PHASE_ENDS if p > cur), None)
+    cur = (now + timedelta(seconds=seconds_to_open(now))).strftime("%H:%M")
+    return next((p for p in PHASE_ENDS if p > cur), PHASE_ENDS[0])  # after 20:00 -> the overnight job, ends 04:00
 
 
-def next_after(until):
-    return next((p for p in PHASE_ENDS if p > until), "")
+def end_time(until, now):
+    """The next moment the clock shows `until` (the overnight job runs past midnight)."""
+    h, m = map(int, until.split(":"))
+    end = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    return end if end > now else end + timedelta(days=1)
+
+
+def seconds_to_open(now=None):
+    """Seconds until the market is open again (0 = it is open)."""
+    t = now or datetime.now(ET)
+    if session_open(t):
+        return 0
+    opening = t.replace(hour=21, minute=0, second=0, microsecond=0)
+    while opening <= t or not session_open(opening):
+        opening += timedelta(days=1)
+    return (opening - t).total_seconds()
 
 
 def chain_next(now, until):
-    """The 'until' the NEXT job should use, '' = nothing more today.
-    The job ended before its phase end (the 350-minute cap) -> carry on with the same phase; it reached the phase end -> next phase."""
-    if not until:
+    """The 'until' the NEXT job should use, '' = do not start one (the weekend has begun)."""
+    if not until or seconds_to_open(now) > WAIT_MAX_SEC:
         return ""
-    return until if now.strftime("%H:%M") < until else next_after(until)
-
-
-def seconds_to_open():
-    """Seconds until today's 04:00 ET pre-market open on a weekday, or None if the open is not today."""
-    t = datetime.now(ET)
-    if t.weekday() >= 5 or t.hour >= 4:
-        return None
-    return ((4 - t.hour) * 60 - t.minute) * 60 - t.second
+    return resolve_until("auto", now)
 
 
 # ---------------------------------------------------------------- 3-minute Pivot R2
@@ -530,7 +568,7 @@ def check_r2(state):
 def fetch_prev_day_levels(symbols):
     """Previous trading day's high / low / close (pre- and after-hours included) and its Classic Pivot levels, from 5 days of 1-minute bars."""
     out = {}
-    today = datetime.now(ET).date()
+    today = trading_date()
     for k in range(0, len(symbols), 40):
         chunk = symbols[k : k + 40]
         raw = yf.download(chunk, period="5d", interval="1m", prepost=bool(PREPOST), group_by="ticker",
@@ -563,7 +601,7 @@ def pdh_state(rows, lv, now):
     if not rows or not lv:
         return None
     last = rows[-1]
-    if (now - last[0]).total_seconds() > R2_MAX_AGE_SEC or last[0].date() != now.date():
+    if (now - last[0]).total_seconds() > R2_MAX_AGE_SEC or trading_date(last[0]) != trading_date(now):
         return None
     near_pct = abs(lv["P"] - lv["h"]) / lv["h"] * 100.0
     return {"price": last[4], "price_ts": last[0], "above": last[4] > lv["h"], "near_pct": near_pct,
@@ -571,7 +609,8 @@ def pdh_state(rows, lv, now):
 
 
 def pdh_message(sym, info, lv, st):
-    return (f"⭐🚨 <b>{sym}</b> 전일고가 돌파 (${fmt_px(lv['h'])}) Pivot (${fmt_px(lv['P'])})\n"
+    night = "🌙 " if info.get("ts") else ""     # only overnight quotes carry their own time stamp
+    return (f"{night}⭐🚨 <b>{sym}</b> 전일고가 돌파 (${fmt_px(lv['h'])}) Pivot (${fmt_px(lv['P'])})\n"
             f"ENTRY R1 {fmt_px(lv['R1'])}")
 
 
@@ -590,7 +629,10 @@ def check_pdh(state, movers_all):
         for s in need:
             levels.setdefault(s, None)                  # no data: do not refetch every minute
     syms = [m["sym"] for m in cands if levels.get(m["sym"])]
-    rows = fetch_1m_rows(syms) if syms else {}
+    # overnight there are no 1-minute bars: the quote's last trade stands in for the latest bar
+    night = {m["sym"]: [(datetime.fromisoformat(m["ts"]), *[m["price"]] * 4, 0.0)] for m in cands if m.get("ts")}
+    day_syms = [s for s in syms if s not in night]
+    rows = {**(fetch_1m_rows(day_syms) if day_syms else {}), **night}
     n_hit = 0
     for m in cands:
         lv = levels.get(m["sym"])
@@ -804,12 +846,15 @@ def cycle(state):
             watch[m["sym"]] = {**m, "first_seen": datetime.now(ET).isoformat()}
             fresh.append(m)
     if fresh and MOVER_ALERTS:
+        night = "🌙 " if fresh[0].get("ts") else ""
         if len(fresh) <= 3:
             for m in fresh:
-                send(f"🚀 <b>{m['sym']}</b> +{m['chg']:.1f}% · ${m['price']:.2f} · 거래량 {fmt_vol(m['vol'])}\n{m['name']}\n{link(m['sym'])}")
+                vol = "야간장" if night else f"거래량 {fmt_vol(m['vol'])}"
+                send(f"{night}🚀 <b>{m['sym']}</b> +{m['chg']:.1f}% · ${m['price']:.2f} · {vol}\n{m['name']}\n{link(m['sym'])}")
         else:
-            rows = "\n".join(f"• <b>{m['sym']}</b> +{m['chg']:.1f}% ${m['price']:.2f} ({fmt_vol(m['vol'])})" for m in fresh)
-            send(f"🚀 페니 +{MIN_CHANGE:.0f}% 신규 {len(fresh)}종목\n{rows}")
+            rows = "\n".join(f"• <b>{m['sym']}</b> +{m['chg']:.1f}% ${m['price']:.2f}"
+                             + ("" if night else f" ({fmt_vol(m['vol'])})") for m in fresh)
+            send(f"{night}🚀 페니 +{MIN_CHANGE:.0f}% 신규 {len(fresh)}종목\n{rows}")
     log(f"movers={len(movers)} new={len(fresh)} watchlist={len(watch)}")
     if CUSTOM_ALERTS:
         try:
@@ -893,7 +938,7 @@ def cmd_get_chat_id():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true")
-    ap.add_argument("--always", action="store_true", help="run even outside 04:00-20:00 ET")
+    ap.add_argument("--always", action="store_true", help="run even when the market is closed")
     ap.add_argument("--max-minutes", type=float, default=0, help="exit gracefully after N minutes (CI jobs)")
     ap.add_argument("--exit-when-closed", action="store_true", help="exit instead of sleeping when the market is closed (CI)")
     ap.add_argument("--until-et", default=None, metavar="HH:MM|auto", help="stop at this ET clock time ('auto' = end of the current phase) and report the next phase")
@@ -912,11 +957,12 @@ def main():
     log(f"start: +{MIN_CHANGE:.0f}% / <${MAX_PRICE} / vol>={fmt_vol(MIN_VOLUME)} / forming_bar={USE_FORMING_BAR} / poll={POLL}s")
     deadline = time.time() + a.max_minutes * 60 if a.max_minutes else None
     until = resolve_until(a.until_et, datetime.now(ET))
+    stop_at = end_time(until, datetime.now(ET)) if until else None
     if until:
         log(f"this job stops at {until} ET")
 
     def keep_running():
-        return (deadline is None or time.time() < deadline) and (until is None or datetime.now(ET).strftime("%H:%M") < until)
+        return (deadline is None or time.time() < deadline) and (stop_at is None or datetime.now(ET) < stop_at)
 
     while keep_running():
         if a.always or a.once or session_open():
@@ -932,13 +978,13 @@ def main():
             time.sleep(POLL)
         else:
             wait = seconds_to_open()
-            # waiting up to 150 min lets a job that GitHub starts early be ready when the pre-market opens
-            # (the open is 08:00 UTC in summer time, 09:00 UTC in winter time)
-            if a.exit_when_closed and (wait is None or wait > 150 * 60):
+            # waiting up to 150 min lets a job that GitHub starts early be ready when the market opens
+            # (the week opens Sunday 21:00 ET = Monday 01:00 UTC in summer time, 02:00 UTC in winter time)
+            if a.exit_when_closed and wait > WAIT_MAX_SEC:
                 return log("market closed - exiting")
             # sleep in 5-minute steps, but wake exactly at the open
-            nap = 300 if wait is None or wait > 300 else max(1, wait)
-            log(f"market closed (04:00-20:00 ET, Mon-Fri) - sleeping {nap}s")
+            nap = 300 if wait > 300 else max(1, wait)
+            log(f"market closed (open Sun 21:00 - Fri 20:00 ET, break 20:00-21:00) - sleeping {nap:.0f}s")
             time.sleep(nap)
     nxt = chain_next(datetime.now(ET), until)
     log(f"exiting for handoff (max runtime or phase end); next job's end time: {nxt or 'none'}")
