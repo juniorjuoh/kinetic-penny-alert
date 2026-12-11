@@ -68,9 +68,12 @@ jobs:
           MIN_VOLUME: ${{ vars.MIN_VOLUME }}
           INCLUDE_OTC: ${{ vars.INCLUDE_OTC }}
           USE_FORMING_BAR: ${{ vars.USE_FORMING_BAR }}
-          # paused on 2026-11-20; 🚀 mover alert back on 2026-12-03. To bring one back, change its "0" to "1".
-          PDH_ALERTS: "1"
-          MOVER_ALERTS: "1"
+          # 2026-12-11: only the 〽️ weekly Pivot R1 alert (+16% and price >= last week's R1) is on.
+          # To bring one back, change its "0" to "1".
+          WR1_ALERTS: "1"
+          WR1_MIN_CHANGE: "16"
+          PDH_ALERTS: "0"
+          MOVER_ALERTS: "0"
           KINETIC_ALERTS: "0"
           R2_ALERTS: "0"
           CUSTOM_ALERTS: "0"
