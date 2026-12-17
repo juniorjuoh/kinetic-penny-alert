@@ -738,8 +738,7 @@ def wr1_message(sym, info, lv, price, r2, ribbon=None):
     else:
         gmma = "💥 -  🔵S - · 🟠L -"
     return (f"{night}〽️ <b>{sym}</b> 주봉 R1 돌파" + (f" (당일 +{chg:.1f}%)" if chg is not None else "") + "\n"
-            f"주봉 R1 <b>${fmt_px(lv['R1'])}</b>  현재가 <b>${fmt_px(price)}</b>  "
-            f"1시간봉 R2 {'$' + fmt_px(r2) if r2 else '-'}\n"
+            f"🧱 <b>${fmt_px(lv['R1'])}</b> · 💵 <b>${fmt_px(price)}</b> · 🕐 {'$' + fmt_px(r2) if r2 else '-'}\n"
             f"{gmma}\n"
             f"{info.get('name', '')}\n{link(sym)}")
 
