@@ -71,6 +71,7 @@ PDH_MIN_CHANGE = env("PDH_MIN_CHANGE", 16.0, float)   # day % change for the can
 PDH_PIVOT_NEAR_PCT = env("PDH_PIVOT_NEAR_PCT", 10.0, float)  # "near" = yesterday's Pivot is within this % of yesterday's high
 WR1_ALERTS = env("WR1_ALERTS", 1, int)            # alert: up >= WR1_MIN_CHANGE and price at/above last week's Pivot R1
 WR1_MIN_CHANGE = env("WR1_MIN_CHANGE", 16.0, float)
+GMMA_SHORT, GMMA_LONG = (3, 5, 8, 10, 12, 15), (30, 35, 40, 45, 50, 60)  # 1-hour EMA groups shown in the 〽️ alert
 PH_ALERTS = env("PH_ALERTS", 1, int)              # alert: up >= PH_MIN_CHANGE and price at/above the previous 1-hour high
 PH_MIN_CHANGE = env("PH_MIN_CHANGE", 16.0, float)
 PH_DAYS = env("PH_DAYS", 10, int)                 # "previous high" = highest 1-hour bar of this many trading days before today
@@ -686,12 +687,60 @@ def hour_r2(rows):
     return pivot_levels(b[-2]["h"], b[-2]["l"], b[-2]["c"])["R2"]
 
 
-def wr1_message(sym, info, lv, price, r2):
+def ribbon_averages(closes, price, now):
+    """1-hour Guppy (GMMA) group averages: (short, long, gap %).  closes = ET-indexed 1-hour closes from Yahoo.
+    Yahoo has no overnight bars (21:00-04:00 ET) while TradingView does, so those hours are filled with the price
+    before them; the result is therefore an estimate.  None = not enough history."""
+    if len(closes) < max(GMMA_LONG):
+        return None
+    hour = now.replace(minute=0, second=0, microsecond=0)
+    days = {trading_date(t) for t in closes.index} | {trading_date(now)}
+    extra = {}
+    for d in sorted(days):
+        if d.weekday() >= 5:
+            continue
+        start = datetime(d.year, d.month, d.day, tzinfo=ET) - timedelta(hours=3)    # 21:00 of the evening before
+        for i in range(7):
+            t = start + timedelta(hours=i)
+            k = closes.index.searchsorted(t, side="right")
+            if t <= hour and k and closes.index[k - 1] != t:
+                extra[t] = float(closes.iloc[k - 1])
+    s = pd.concat([closes, pd.Series(extra, dtype=float)]).sort_index() if extra else closes.copy()
+    if s.index[-1] < hour:
+        s = pd.concat([s, pd.Series({hour: price}, dtype=float)])
+    else:
+        s.iloc[-1] = price                              # the latest price is the close of the forming bar
+    short, long_ = (float(np.mean([s.ewm(span=n, adjust=False).mean().iloc[-1] for n in g]))
+                    for g in (GMMA_SHORT, GMMA_LONG))
+    return short, long_, (short - long_) / long_ * 100.0
+
+
+def fetch_ribbon(sym, price, now):
+    d = yf.download([sym], period="3mo", interval="1h", prepost=True, group_by="ticker",
+                    auto_adjust=False, threads=False, progress=False)
+    if d is None or d.empty:
+        return None
+    if isinstance(d.columns, pd.MultiIndex):
+        d = d[sym]
+    c = d["Close"].dropna()
+    if c.empty:
+        return None
+    c.index = c.index.tz_convert(ET)
+    return ribbon_averages(c, price, now)
+
+
+def wr1_message(sym, info, lv, price, r2, ribbon=None):
     night = "🌙 " if info.get("ts") else ""
     chg = info.get("chg")
+    if ribbon:
+        short, long_, gap = ribbon
+        gmma = f"Short % ${fmt_px(short)} · Long % ${fmt_px(long_)} ((Gap)) ≈ {gap:+.1f}%"
+    else:
+        gmma = "Short % - · Long % - ((Gap)) -"
     return (f"{night}〽️ <b>{sym}</b> 주봉 R1 돌파" + (f" (당일 +{chg:.1f}%)" if chg is not None else "") + "\n"
             f"주봉 R1 <b>${fmt_px(lv['R1'])}</b>  현재가 <b>${fmt_px(price)}</b>  "
             f"1시간봉 R2 {'$' + fmt_px(r2) if r2 else '-'}\n"
+            f"{gmma}\n"
             f"{info.get('name', '')}\n{link(sym)}")
 
 
@@ -728,7 +777,12 @@ def check_wr1(state, movers_all):
         if price is not None and price >= lv["R1"]:
             sent.append(s)                              # recorded first: a send problem must not cause a repeat storm
             n_hit += 1
-            send(wr1_message(s, m, lv, price, r2))
+            try:
+                ribbon = fetch_ribbon(s, price, now)
+            except Exception as e:                      # the averages are extra information: never lose the alert
+                log(f"{s} 1h averages failed: {e!r}")
+                ribbon = None
+            send(wr1_message(s, m, lv, price, r2, ribbon))
     log(f"weekly R1 check: candidates {len(cands)}, alerts {n_hit}")
 
 
