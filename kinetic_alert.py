@@ -71,7 +71,10 @@ PDH_MIN_CHANGE = env("PDH_MIN_CHANGE", 16.0, float)   # day % change for the can
 PDH_PIVOT_NEAR_PCT = env("PDH_PIVOT_NEAR_PCT", 10.0, float)  # "near" = yesterday's Pivot is within this % of yesterday's high
 WR1_ALERTS = env("WR1_ALERTS", 1, int)            # alert: up >= WR1_MIN_CHANGE and price at/above last week's Pivot R1
 WR1_MIN_CHANGE = env("WR1_MIN_CHANGE", 16.0, float)
-MIN_AVG_VOL = env("MIN_AVG_VOL", 0, int)   # pre/post-market universe: 3-month avg volume floor (0 = none, 2026-12-03)
+PH_ALERTS = env("PH_ALERTS", 1, int)              # alert: up >= PH_MIN_CHANGE and price at/above the previous 1-hour high
+PH_MIN_CHANGE = env("PH_MIN_CHANGE", 16.0, float)
+PH_DAYS = env("PH_DAYS", 10, int)                 # "previous high" = highest 1-hour bar of this many trading days before today
+MIN_AVG_VOL = env("MIN_AVG_VOL", 0, int)  # pre/post-market universe: 3-month avg volume floor (0 = none, 2026-12-03)
 MIN_EXT_VOLUME = env("MIN_EXT_VOLUME", 50_000, int)  # pre-market volume floor (only if Yahoo reports it)
 MIN_BARS = 60
 PERIOD = "58d"  # Yahoo caps 30m data at 60 days
@@ -729,6 +732,81 @@ def check_wr1(state, movers_all):
     log(f"weekly R1 check: candidates {len(cands)}, alerts {n_hit}")
 
 
+# ---------------------------------------------------------------- previous high on the 1-hour chart (+16%)
+def fetch_hour_highs(symbols):
+    """Highest 1-hour bar (pre- and after-hours included) of the last PH_DAYS trading days before today."""
+    out = {}
+    today = trading_date()
+    for k in range(0, len(symbols), 40):
+        chunk = symbols[k : k + 40]
+        raw = yf.download(chunk, period="1mo", interval="1h", prepost=bool(PREPOST), group_by="ticker",
+                          auto_adjust=False, threads=False, progress=False)
+        if raw is None or raw.empty:
+            continue
+        if isinstance(raw.columns, pd.MultiIndex):
+            present = set(raw.columns.get_level_values(0))
+            frames = {s: raw[s] for s in chunk if s in present}
+        else:
+            frames = {chunk[0]: raw}
+        for s, d in frames.items():
+            d = d.dropna(subset=["High"])
+            if d.empty:
+                continue
+            days = [trading_date(ts) for ts in d.index.tz_convert(ET)]
+            keep = set(sorted({x for x in days if x < today})[-PH_DAYS:])
+            if not keep:
+                continue
+            h = float(d["High"][[x in keep for x in days]].max())
+            if h > 0:
+                out[s] = {"h": h, "from": min(keep).isoformat(), "to": max(keep).isoformat()}
+    return out
+
+
+def ph_message(sym, info, lv, price):
+    night = "🌙 " if info.get("ts") else ""
+    chg = info.get("chg")
+    return (f"{night}🚩 <b>{sym}</b> 1시간봉 전고점 돌파" + (f" (당일 +{chg:.1f}%)" if chg is not None else "") + "\n"
+            f"전고점 <b>${fmt_px(lv['h'])}</b>  현재가 <b>${fmt_px(price)}</b>\n"
+            f"{info.get('name', '')}\n{link(sym)}")
+
+
+def check_ph(state, movers_all):
+    """Candidates = penny movers up >= PH_MIN_CHANGE.  Alert once per day when the latest price is at or above
+    the previous 1-hour high."""
+    sent = state.setdefault("ph_sent", [])
+    levels = state.setdefault("ph_levels", {})
+    now = datetime.now(ET)
+    cands = [m for m in movers_all if m["sym"] not in sent and (m.get("chg") or 0) >= PH_MIN_CHANGE]
+    if not cands:
+        return
+    need = [m["sym"] for m in cands if m["sym"] not in levels]
+    if need:
+        levels.update(fetch_hour_highs(need))
+        for s in need:
+            levels.setdefault(s, None)                  # no data: do not refetch every minute
+    cands = [m for m in cands if levels.get(m["sym"])]
+    # overnight there are no 1-minute bars: the quote's last trade is the price
+    day_syms = [m["sym"] for m in cands if not m.get("ts")]
+    rows = fetch_1m_rows(day_syms) if day_syms else {}
+    n_hit = 0
+    for m in cands:
+        s, lv = m["sym"], levels[m["sym"]]
+        if m.get("ts"):
+            price = m["price"]
+            if (now - datetime.fromisoformat(m["ts"])).total_seconds() > R2_MAX_AGE_SEC:
+                continue
+        else:
+            r = rows.get(s)
+            if not r or (now - r[-1][0]).total_seconds() > R2_MAX_AGE_SEC:
+                continue                                # no recent trade: never alert on a stale price
+            price = r[-1][4]
+        if price is not None and price >= lv["h"]:
+            sent.append(s)                              # recorded first: a send problem must not cause a repeat storm
+            n_hit += 1
+            send(ph_message(s, m, lv, price))
+    log(f"previous-high check: candidates {len(cands)}, alerts {n_hit}")
+
+
 # ---------------------------------------------------------------- your own tickers (typed in Telegram) -> 3m "5H" breakout
 TICKER_RE = re.compile(r"^\$?([A-Za-z]{1,5}(?:[.\-][A-Za-z]{1,2})?)$")
 REMOVE_WORDS = {"삭제", "제거", "remove", "del", "delete", "rm"}
@@ -916,7 +994,8 @@ def check_custom(state):
 # ---------------------------------------------------------------- one cycle
 def cycle(state):
     try:
-        movers_all = find_movers(min([MIN_CHANGE] + [PDH_MIN_CHANGE] * bool(PDH_ALERTS) + [WR1_MIN_CHANGE] * bool(WR1_ALERTS)))
+        movers_all = find_movers(min([MIN_CHANGE] + [PDH_MIN_CHANGE] * bool(PDH_ALERTS) + [WR1_MIN_CHANGE] * bool(WR1_ALERTS)
+                                      + [PH_MIN_CHANGE] * bool(PH_ALERTS)))
     except Exception as e:  # keep running on transient Yahoo errors
         log(f"screener failed: {e!r}")
         movers_all = []
@@ -962,6 +1041,11 @@ def cycle(state):
             check_wr1(state, movers_all)
         except Exception as e:                  # never let this check stop the main alerts
             log(f"weekly R1 check failed: {e!r}")
+    if PH_ALERTS:
+        try:
+            check_ph(state, movers_all)
+        except Exception as e:                  # never let this check stop the main alerts
+            log(f"previous-high check failed: {e!r}")
     if not watch or not KINETIC_ALERTS:
         return
 
