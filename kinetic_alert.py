@@ -734,9 +734,9 @@ def wr1_message(sym, info, lv, price, r2, ribbon=None):
     chg = info.get("chg")
     if ribbon:
         short, long_, gap = ribbon
-        gmma = f"Short % ${fmt_px(short)} · Long % ${fmt_px(long_)} ((Gap)) ≈ {gap:+.1f}%"
+        gmma = f"💥 {gap:+.1f}%  🔵S ${fmt_px(short)} · 🟠L ${fmt_px(long_)}"
     else:
-        gmma = "Short % - · Long % - ((Gap)) -"
+        gmma = "💥 -  🔵S - · 🟠L -"
     return (f"{night}〽️ <b>{sym}</b> 주봉 R1 돌파" + (f" (당일 +{chg:.1f}%)" if chg is not None else "") + "\n"
             f"주봉 R1 <b>${fmt_px(lv['R1'])}</b>  현재가 <b>${fmt_px(price)}</b>  "
             f"1시간봉 R2 {'$' + fmt_px(r2) if r2 else '-'}\n"
