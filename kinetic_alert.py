@@ -729,14 +729,25 @@ def fetch_ribbon(sym, price, now):
     return ribbon_averages(c, price, now)
 
 
+def ribbon_line(ribbon):
+    if not ribbon:
+        return "💥 -  🔵S - · 🟠L -"
+    short, long_, gap = ribbon
+    return f"💥 {gap:+.1f}%  🔵S ${fmt_px(short)} · 🟠L ${fmt_px(long_)}"
+
+
+def safe_ribbon(sym, price, now):
+    try:
+        return fetch_ribbon(sym, price, now)
+    except Exception as e:                              # the averages are extra information: never lose the alert
+        log(f"{sym} 1h averages failed: {e!r}")
+        return None
+
+
 def wr1_message(sym, info, lv, price, r2, ribbon=None):
     night = "🌙 " if info.get("ts") else ""
     chg = info.get("chg")
-    if ribbon:
-        short, long_, gap = ribbon
-        gmma = f"💥 {gap:+.1f}%  🔵S ${fmt_px(short)} · 🟠L ${fmt_px(long_)}"
-    else:
-        gmma = "💥 -  🔵S - · 🟠L -"
+    gmma = ribbon_line(ribbon)
     return (f"{night}〽️ <b>{sym}</b> 주봉 R1 돌파" + (f" (당일 +{chg:.1f}%)" if chg is not None else "") + "\n"
             f"🧱 <b>${fmt_px(lv['R1'])}</b> · 💵 <b>${fmt_px(price)}</b> · 🕐 {'$' + fmt_px(r2) if r2 else '-'}\n"
             f"{gmma}\n"
@@ -776,12 +787,7 @@ def check_wr1(state, movers_all):
         if price is not None and price >= lv["R1"]:
             sent.append(s)                              # recorded first: a send problem must not cause a repeat storm
             n_hit += 1
-            try:
-                ribbon = fetch_ribbon(s, price, now)
-            except Exception as e:                      # the averages are extra information: never lose the alert
-                log(f"{s} 1h averages failed: {e!r}")
-                ribbon = None
-            send(wr1_message(s, m, lv, price, r2, ribbon))
+            send(wr1_message(s, m, lv, price, r2, safe_ribbon(s, price, now)))
     log(f"weekly R1 check: candidates {len(cands)}, alerts {n_hit}")
 
 
@@ -815,11 +821,12 @@ def fetch_hour_highs(symbols):
     return out
 
 
-def ph_message(sym, info, lv, price):
+def ph_message(sym, info, lv, price, ribbon=None):
     night = "🌙 " if info.get("ts") else ""
     chg = info.get("chg")
     return (f"{night}🚩 <b>{sym}</b> 1시간봉 전고점 돌파" + (f" (당일 +{chg:.1f}%)" if chg is not None else "") + "\n"
             f"전고점 <b>${fmt_px(lv['h'])}</b>  현재가 <b>${fmt_px(price)}</b>\n"
+            f"{ribbon_line(ribbon)}\n"
             f"{info.get('name', '')}\n{link(sym)}")
 
 
@@ -856,7 +863,7 @@ def check_ph(state, movers_all):
         if price is not None and price >= lv["h"]:
             sent.append(s)                              # recorded first: a send problem must not cause a repeat storm
             n_hit += 1
-            send(ph_message(s, m, lv, price))
+            send(ph_message(s, m, lv, price, safe_ribbon(s, price, now)))
     log(f"previous-high check: candidates {len(cands)}, alerts {n_hit}")
 
 
