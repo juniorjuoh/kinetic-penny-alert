@@ -75,6 +75,9 @@ GMMA_SHORT, GMMA_LONG = (3, 5, 8, 10, 12, 15), (30, 35, 40, 45, 50, 60)  # 1-hou
 PH_ALERTS = env("PH_ALERTS", 1, int)              # alert: up >= PH_MIN_CHANGE and price at/above the previous 1-hour high
 PH_MIN_CHANGE = env("PH_MIN_CHANGE", 16.0, float)
 PH_DAYS = env("PH_DAYS", 10, int)                 # "previous high" = highest 1-hour bar of this many trading days before today
+PV_ALERTS = env("PV_ALERTS", 1, int)              # alert: up >= PV_MIN_CHANGE, price breaks the daily Pivot P upward, 1-hour P near it
+PV_MIN_CHANGE = env("PV_MIN_CHANGE", 16.0, float)
+PV_NEAR_PCT = env("PV_NEAR_PCT", 5.0, float)      # |1-hour P - daily P| within this % of the daily P
 MIN_AVG_VOL = env("MIN_AVG_VOL", 0, int)  # pre/post-market universe: 3-month avg volume floor (0 = none, 2026-12-03)
 MIN_EXT_VOLUME = env("MIN_EXT_VOLUME", 50_000, int)  # pre-market volume floor (only if Yahoo reports it)
 MIN_BARS = 60
@@ -867,6 +870,121 @@ def check_ph(state, movers_all):
     log(f"previous-high check: candidates {len(cands)}, alerts {n_hit}")
 
 
+# ---------------------------------------------------------------- upward break of the daily Pivot, with the 1-hour Pivot near it
+def fetch_day_pivots(symbols):
+    """Pivot P and close of the last completed daily bar (regular session) before today's trading date."""
+    out = {}
+    today = trading_date()
+    for k in range(0, len(symbols), 40):
+        chunk = symbols[k : k + 40]
+        raw = yf.download(chunk, period="1mo", interval="1d", group_by="ticker",
+                          auto_adjust=False, threads=False, progress=False)
+        if raw is None or raw.empty:
+            continue
+        if isinstance(raw.columns, pd.MultiIndex):
+            present = set(raw.columns.get_level_values(0))
+            frames = {s: raw[s] for s in chunk if s in present}
+        else:
+            frames = {chunk[0]: raw}
+        for s, d in frames.items():
+            d = d.dropna(subset=["Close"])
+            d = d[[ts.date() < today for ts in d.index]]
+            if d.empty:
+                continue
+            b = d.iloc[-1]
+            h, l, c = float(b["High"]), float(b["Low"]), float(b["Close"])
+            if h > 0:
+                out[s] = {"date": d.index[-1].date().isoformat(), "close": c, **pivot_levels(h, l, c)}
+    return out
+
+
+def fetch_hour_pivots(symbols, now):
+    """Pivot P of the last completed 1-hour bar (pre- and after-hours included; Yahoo has no overnight bars)."""
+    out = {}
+    for k in range(0, len(symbols), 40):
+        chunk = symbols[k : k + 40]
+        raw = yf.download(chunk, period="5d", interval="1h", prepost=bool(PREPOST), group_by="ticker",
+                          auto_adjust=False, threads=False, progress=False)
+        if raw is None or raw.empty:
+            continue
+        if isinstance(raw.columns, pd.MultiIndex):
+            present = set(raw.columns.get_level_values(0))
+            frames = {s: raw[s] for s in chunk if s in present}
+        else:
+            frames = {chunk[0]: raw}
+        for s, d in frames.items():
+            d = d.dropna(subset=["Close"])
+            if d.empty:
+                continue
+            if d.index[-1] + timedelta(hours=1) > now:          # the bar that is still forming
+                d = d.iloc[:-1]
+            if d.empty:
+                continue
+            b = d.iloc[-1]
+            out[s] = float((b["High"] + b["Low"] + b["Close"]) / 3.0)
+    return out
+
+
+def pv_message(sym, info, level, price, ribbon=None):
+    night = "🌙 " if info.get("ts") else ""
+    return (f"{night}😎 <b>{sym}</b> 일봉 P 돌파\n"
+            f"🧱 P <b>${fmt_px(level['P'])}</b> · 💵 <b>${fmt_px(price)}</b>\n"
+            f"{ribbon_line(ribbon)}\n{link(sym)}")
+
+
+def check_pv(state, movers_all):
+    """Candidates = penny movers up >= PV_MIN_CHANGE.  Alert once per day when the price has come from below the
+    daily Pivot P to at/above it AND the 1-hour Pivot is within PV_NEAR_PCT % of that daily P."""
+    sent = state.setdefault("pv_sent", [])
+    levels = state.setdefault("pv_levels", {})
+    hours = state.setdefault("pv_h1", {})
+    lows = state.setdefault("pv_low", {})
+    now = datetime.now(ET)
+    cands = [m for m in movers_all if m["sym"] not in sent and (m.get("chg") or 0) >= PV_MIN_CHANGE]
+    if not cands:
+        return
+    need = [m["sym"] for m in cands if m["sym"] not in levels]
+    if need:
+        levels.update(fetch_day_pivots(need))
+        for s in need:
+            levels.setdefault(s, None)                  # no data: do not refetch every minute
+    cands = [m for m in cands if levels.get(m["sym"])]
+    # overnight there are no 1-minute bars: the quote's last trade is the price
+    day_syms = [m["sym"] for m in cands if not m.get("ts")]
+    rows = fetch_1m_rows(day_syms) if day_syms else {}
+    crossed = []
+    for m in cands:
+        s, lv = m["sym"], levels[m["sym"]]
+        if m.get("ts"):
+            price = low = m["price"]
+            if price is None or (now - datetime.fromisoformat(m["ts"])).total_seconds() > R2_MAX_AGE_SEC:
+                continue
+        else:
+            r = rows.get(s)
+            if not r or (now - r[-1][0]).total_seconds() > R2_MAX_AGE_SEC:
+                continue                                # no recent trade: never alert on a stale price
+            price = r[-1][4]
+            low = min(x[3] for x in r if trading_date(x[0]) == trading_date(now))
+        lows[s] = low = min(low, lows.get(s, low))
+        # "upward": it was below P today (or closed below it last time) and is at/above it now
+        if price >= lv["P"] and min(low, lv["close"]) < lv["P"]:
+            crossed.append((m, price))
+    key = f"{now:%d %H}{now.minute >= 30}"              # 1-hour bars complete on the hour or the half hour
+    need = [m["sym"] for m, _ in crossed if hours.get(m["sym"], [None])[0] != key]
+    if need:
+        got = fetch_hour_pivots(need, now)
+        for s in need:
+            hours[s] = [key, got.get(s)]
+    n_hit = 0
+    for m, price in crossed:
+        s, lv, p60 = m["sym"], levels[m["sym"]], hours[m["sym"]][1]
+        if p60 and abs(p60 - lv["P"]) / lv["P"] * 100.0 <= PV_NEAR_PCT:
+            sent.append(s)                              # recorded first: a send problem must not cause a repeat storm
+            n_hit += 1
+            send(pv_message(s, m, lv, price, safe_ribbon(s, price, now)))
+    log(f"daily-P check: candidates {len(cands)}, crossed {len(crossed)}, alerts {n_hit}")
+
+
 # ---------------------------------------------------------------- your own tickers (typed in Telegram) -> 3m "5H" breakout
 TICKER_RE = re.compile(r"^\$?([A-Za-z]{1,5}(?:[.\-][A-Za-z]{1,2})?)$")
 REMOVE_WORDS = {"삭제", "제거", "remove", "del", "delete", "rm"}
@@ -1055,7 +1173,7 @@ def check_custom(state):
 def cycle(state):
     try:
         movers_all = find_movers(min([MIN_CHANGE] + [PDH_MIN_CHANGE] * bool(PDH_ALERTS) + [WR1_MIN_CHANGE] * bool(WR1_ALERTS)
-                                      + [PH_MIN_CHANGE] * bool(PH_ALERTS)))
+                                      + [PH_MIN_CHANGE] * bool(PH_ALERTS) + [PV_MIN_CHANGE] * bool(PV_ALERTS)))
     except Exception as e:  # keep running on transient Yahoo errors
         log(f"screener failed: {e!r}")
         movers_all = []
@@ -1106,6 +1224,11 @@ def cycle(state):
             check_ph(state, movers_all)
         except Exception as e:                  # never let this check stop the main alerts
             log(f"previous-high check failed: {e!r}")
+    if PV_ALERTS:
+        try:
+            check_pv(state, movers_all)
+        except Exception as e:                  # never let this check stop the main alerts
+            log(f"daily-P check failed: {e!r}")
     if not watch or not KINETIC_ALERTS:
         return
 
