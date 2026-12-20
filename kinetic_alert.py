@@ -709,7 +709,7 @@ def ribbon_averages(closes, price, now):
             if t <= hour and k and closes.index[k - 1] != t:
                 extra[t] = float(closes.iloc[k - 1])
     s = pd.concat([closes, pd.Series(extra, dtype=float)]).sort_index() if extra else closes.copy()
-    if s.index[-1] < hour:
+    if s.index[-1] + timedelta(hours=1) <= now:         # regular-hours bars start at :30, so compare with the bar's end
         s = pd.concat([s, pd.Series({hour: price}, dtype=float)])
     else:
         s.iloc[-1] = price                              # the latest price is the close of the forming bar
