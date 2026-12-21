@@ -65,7 +65,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MIN_CHANGE_PCT: "16"      # 🚀 mover alert threshold (2026-12-03: 16%)
           MAX_PRICE: "10"           # price cap for both alerts (2026-12-03: $10)
-          MIN_VOLUME: ${{ vars.MIN_VOLUME }}
+          MIN_VOLUME: "0"           # no volume floor (2026-12-22): the alert comes as soon as +16% is reached
+          MIN_EXT_VOLUME: "0"
           INCLUDE_OTC: ${{ vars.INCLUDE_OTC }}
           USE_FORMING_BAR: ${{ vars.USE_FORMING_BAR }}
           # On (code defaults): 😎 daily Pivot P upward break and 📍 +16% with daily/1-hour P within 5% (2026-12-22).
