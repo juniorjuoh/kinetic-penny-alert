@@ -218,9 +218,15 @@ def screen_movers(min_change=None):
     ]
     if not INCLUDE_OTC:
         conds.append(EquityQuery("is-in", ["exchange", "NMS", "NCM", "NGM", "NYQ", "ASE", "BTS"]))
-    res = yf.screen(EquityQuery("and", conds), sortField="percentchange", sortAsc=False, size=100)
+    rows = []
+    for off in range(0, 1000, 250):              # without a volume floor there can be more than one page of movers
+        res = yf.screen(EquityQuery("and", conds), sortField="percentchange", sortAsc=False, size=250, offset=off)
+        page = res.get("quotes", [])
+        rows += page
+        if len(page) < 250:
+            break
     out = []
-    for q in res.get("quotes", []):
+    for q in rows:
         sym = q.get("symbol", "")
         if not sym or "-" in sym or "=" in sym or q.get("quoteType", "EQUITY") != "EQUITY":
             continue
