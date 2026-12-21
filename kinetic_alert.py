@@ -81,7 +81,7 @@ PV_NEAR_PCT = env("PV_NEAR_PCT", 5.0, float)      # |1-hour P - daily P| within 
 PN_ALERTS = env("PN_ALERTS", 1, int)              # alert: up >= PN_MIN_CHANGE and the Pivot R1 within PN_R1_PCT % above the Pivot P
 PN_MIN_CHANGE = env("PN_MIN_CHANGE", 16.0, float)
 PN_R1_PCT = env("PN_R1_PCT", 10.0, float)
-PB_ALERTS = env("PB_ALERTS", 1, int)              # alert: a stock that got the 📍/😎 alert pulls back between its daily P and 1-hour P
+PB_ALERTS = env("PB_ALERTS", 1, int)              # alert: a stock that got the 👀/😎 alert pulls back between its daily P and 1-hour P
 MIN_AVG_VOL = env("MIN_AVG_VOL", 0, int)  # pre/post-market universe: 3-month avg volume floor (0 = none, 2026-12-03)
 MIN_EXT_VOLUME = env("MIN_EXT_VOLUME", 50_000, int)  # pre-market volume floor (only if Yahoo reports it)
 MIN_BARS = 60
@@ -998,7 +998,7 @@ def check_pv(state, movers_all):
 # ---------------------------------------------------------------- up >= 16% with the daily and 1-hour Pivots close together
 def pn_message(sym, info, p_day, r1, price, ribbon=None):
     night = "🌙 " if info.get("ts") else ""
-    return (f"{night}📍 <b>{sym}</b> 당일 +{info['chg']:.1f}%\n"
+    return (f"{night}👀 <b>{sym}</b> 당일 +{info['chg']:.1f}%\n"
             f"🧱 P <b>${fmt_px(p_day)}</b> · 🎯 R1 <b>${fmt_px(r1)}</b> ({(r1 - p_day) / p_day * 100:+.1f}%) · 💵 <b>${fmt_px(price)}</b>\n"
             f"{ribbon_line(ribbon)}\n{info.get('name') or ''}\n{link(sym)}")
 
@@ -1032,13 +1032,13 @@ def check_pn(state, movers_all):
 
 # ---------------------------------------------------------------- pullback between the daily P and the 1-hour P
 def pb_message(sym, name, chg, p_day, p60, price, ribbon=None, night=False):
-    return (f"{'🌙 ' if night else ''}↩️ <b>{sym}</b> 일봉·60분 P 사이로 되돌림 (당일 {chg:+.1f}%)\n"
+    return (f"{'🌙 ' if night else ''}↩️ <b>{sym}</b> 되돌림 (당일 {chg:+.1f}%)\n"
             f"🧱 일봉 P <b>${fmt_px(p_day)}</b> · 🕐 60분 P <b>${fmt_px(p60)}</b> · 💵 <b>${fmt_px(price)}</b>\n"
             f"{ribbon_line(ribbon)}\n{name or ''}\n{link(sym)}")
 
 
 def check_pb(state, movers_all):
-    """Stocks that already got the 📍 or 😎 alert today: alert once when the price comes back down into the band between
+    """Stocks that already got the 👀 or 😎 alert today: alert once when the price comes back down into the band between
     the daily Pivot P and the last completed 1-hour Pivot.  It has to have been above the band first (armed), so a stock
     that was already inside the band when it was announced does not alert at once.  The stock may be far below +16%
     by then, so its price is read here, not from the movers list."""
