@@ -81,6 +81,7 @@ PV_NEAR_PCT = env("PV_NEAR_PCT", 5.0, float)      # |1-hour P - daily P| within 
 PN_ALERTS = env("PN_ALERTS", 1, int)              # alert: up >= PN_MIN_CHANGE and daily P / 1-hour P within PN_NEAR_PCT of each other
 PN_MIN_CHANGE = env("PN_MIN_CHANGE", 16.0, float)
 PN_NEAR_PCT = env("PN_NEAR_PCT", 5.0, float)
+PB_ALERTS = env("PB_ALERTS", 1, int)              # alert: a stock that got the 📍/😎 alert pulls back between its daily P and 1-hour P
 MIN_AVG_VOL = env("MIN_AVG_VOL", 0, int)  # pre/post-market universe: 3-month avg volume floor (0 = none, 2026-12-03)
 MIN_EXT_VOLUME = env("MIN_EXT_VOLUME", 50_000, int)  # pre-market volume floor (only if Yahoo reports it)
 MIN_BARS = 60
@@ -1030,6 +1031,63 @@ def check_pn(state, movers_all):
     log(f"P-near check: candidates {len(cands)}, alerts {n_hit}")
 
 
+# ---------------------------------------------------------------- pullback between the daily P and the 1-hour P
+def pb_message(sym, name, chg, p_day, p60, price, ribbon=None, night=False):
+    return (f"{'🌙 ' if night else ''}↩️ <b>{sym}</b> 일봉·60분 P 사이로 되돌림 (당일 {chg:+.1f}%)\n"
+            f"🧱 일봉 P <b>${fmt_px(p_day)}</b> · 🕐 60분 P <b>${fmt_px(p60)}</b> · 💵 <b>${fmt_px(price)}</b>\n"
+            f"{ribbon_line(ribbon)}\n{name or ''}\n{link(sym)}")
+
+
+def check_pb(state, movers_all):
+    """Stocks that already got the 📍 or 😎 alert today: alert once when the price comes back down into the band between
+    the daily Pivot P and the last completed 1-hour Pivot.  It has to have been above the band first (armed), so a stock
+    that was already inside the band when it was announced does not alert at once.  The stock may be far below +16%
+    by then, so its price is read here, not from the movers list."""
+    sent = state.setdefault("pb_sent", [])
+    armed = state.setdefault("pb_armed", [])
+    levels = state.setdefault("pv_levels", {})
+    hours = state.setdefault("pv_h1", {})
+    names = {m["sym"]: m.get("name", "") for m in movers_all}
+    tracked = [s for s in dict.fromkeys(state.get("pn_sent", []) + state.get("pv_sent", [])) if s not in sent and levels.get(s)]
+    if not tracked:
+        return
+    now = datetime.now(ET)
+    key = f"{now:%d %H}{now.minute >= 30}"
+    need = [s for s in tracked if hours.get(s, [None])[0] != key]
+    if need:
+        got = fetch_hour_pivots(need, now)
+        for s in need:
+            hours[s] = [key, got.get(s)]
+    night = market_phase() == "overnight"
+    price_of = {}                                       # sym -> (last price, lowest price since the last minutes)
+    if night:
+        for q in batch_quotes(tracked, overnight=True):
+            stamp, px = q.get("overnightMarketTime"), q.get("overnightMarketPrice")
+            if px and stamp and (now - datetime.fromtimestamp(stamp, ET)).total_seconds() <= R2_MAX_AGE_SEC:
+                price_of[q["symbol"]] = (float(px), float(px), float(px))
+    else:
+        for s, r in fetch_1m_rows(tracked).items():
+            if r and (now - r[-1][0]).total_seconds() <= R2_MAX_AGE_SEC:   # no recent trade: never alert on a stale price
+                recent = [x for x in r if (now - x[0]).total_seconds() <= 180]
+                price_of[s] = (r[-1][4], min(x[3] for x in recent), max(x[2] for x in recent))
+    n_hit = 0
+    for s in tracked:
+        p60, got = hours.get(s, [None, None])[1], price_of.get(s)
+        if not p60 or not got:
+            continue
+        price, lo_px, hi_px = got
+        p_day = levels[s]["P"]
+        lo, hi = min(p_day, p60), max(p_day, p60)
+        if price > hi and s not in armed:
+            armed.append(s)
+        if s in armed and lo_px <= hi and hi_px >= lo:   # the price (or this minute's range) touches the band
+            sent.append(s)                              # recorded first: a send problem must not cause a repeat storm
+            n_hit += 1
+            chg = (price / levels[s]["close"] - 1.0) * 100.0
+            send(pb_message(s, names.get(s, ""), chg, p_day, p60, price, safe_ribbon(s, price, now), night))
+    log(f"pullback check: tracked {len(tracked)}, alerts {n_hit}")
+
+
 # ---------------------------------------------------------------- your own tickers (typed in Telegram) -> 3m "5H" breakout
 TICKER_RE = re.compile(r"^\$?([A-Za-z]{1,5}(?:[.\-][A-Za-z]{1,2})?)$")
 REMOVE_WORDS = {"삭제", "제거", "remove", "del", "delete", "rm"}
@@ -1280,6 +1338,11 @@ def cycle(state):
             check_pn(state, movers_all)
         except Exception as e:                  # never let this check stop the main alerts
             log(f"P-near check failed: {e!r}")
+    if PB_ALERTS:
+        try:
+            check_pb(state, movers_all)
+        except Exception as e:                  # never let this check stop the main alerts
+            log(f"pullback check failed: {e!r}")
     if not watch or not KINETIC_ALERTS:
         return
 
