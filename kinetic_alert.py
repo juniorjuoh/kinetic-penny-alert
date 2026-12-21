@@ -78,9 +78,9 @@ PH_DAYS = env("PH_DAYS", 10, int)                 # "previous high" = highest 1-
 PV_ALERTS = env("PV_ALERTS", 1, int)              # alert: up >= PV_MIN_CHANGE, price breaks the daily Pivot P upward, 1-hour P near it
 PV_MIN_CHANGE = env("PV_MIN_CHANGE", 16.0, float)
 PV_NEAR_PCT = env("PV_NEAR_PCT", 5.0, float)      # |1-hour P - daily P| within this % of the daily P
-PN_ALERTS = env("PN_ALERTS", 1, int)              # alert: up >= PN_MIN_CHANGE and daily P / 1-hour P within PN_NEAR_PCT of each other
+PN_ALERTS = env("PN_ALERTS", 1, int)              # alert: up >= PN_MIN_CHANGE and the Pivot R1 within PN_R1_PCT % above the Pivot P
 PN_MIN_CHANGE = env("PN_MIN_CHANGE", 16.0, float)
-PN_NEAR_PCT = env("PN_NEAR_PCT", 5.0, float)
+PN_R1_PCT = env("PN_R1_PCT", 10.0, float)
 PB_ALERTS = env("PB_ALERTS", 1, int)              # alert: a stock that got the 📍/😎 alert pulls back between its daily P and 1-hour P
 MIN_AVG_VOL = env("MIN_AVG_VOL", 0, int)  # pre/post-market universe: 3-month avg volume floor (0 = none, 2026-12-03)
 MIN_EXT_VOLUME = env("MIN_EXT_VOLUME", 50_000, int)  # pre-market volume floor (only if Yahoo reports it)
@@ -996,21 +996,20 @@ def check_pv(state, movers_all):
 
 
 # ---------------------------------------------------------------- up >= 16% with the daily and 1-hour Pivots close together
-def pn_message(sym, info, p_day, p60, price, ribbon=None):
+def pn_message(sym, info, p_day, r1, price, ribbon=None):
     night = "🌙 " if info.get("ts") else ""
     return (f"{night}📍 <b>{sym}</b> 당일 +{info['chg']:.1f}%\n"
-            f"🧱 일봉 P <b>${fmt_px(p_day)}</b> · 🕐 60분 P <b>${fmt_px(p60)}</b> · 💵 <b>${fmt_px(price)}</b>\n"
+            f"🧱 P <b>${fmt_px(p_day)}</b> · 🎯 R1 <b>${fmt_px(r1)}</b> ({(r1 - p_day) / p_day * 100:+.1f}%) · 💵 <b>${fmt_px(price)}</b>\n"
             f"{ribbon_line(ribbon)}\n{info.get('name') or ''}\n{link(sym)}")
 
 
 def check_pn(state, movers_all):
-    """Alert once per day for a penny mover up >= PN_MIN_CHANGE % whose daily Pivot P and last completed 1-hour Pivot
-    are within PN_NEAR_PCT % of each other, at the moment it qualifies (no break of any level needed).
-    A stock that already got the daily-P break alert (😎) is skipped: that alert says the same and more."""
+    """Alert once per day for a penny mover up >= PN_MIN_CHANGE % whose Pivot R1 is within PN_R1_PCT % above its Pivot P
+    (the Toss chart's Pivot / R1 lines: the last completed day), at the moment it qualifies (no break of any level
+    needed).  A stock that already got the daily-P break alert (😎) is skipped: that alert says the same and more."""
     sent = state.setdefault("pn_sent", [])
     skip = set(sent) | set(state.get("pv_sent", []))
     levels = state.setdefault("pv_levels", {})
-    hours = state.setdefault("pv_h1", {})
     now = datetime.now(ET)
     cands = [m for m in movers_all if m["sym"] not in skip and (m.get("chg") or 0) >= PN_MIN_CHANGE and m.get("price")]
     if not cands:
@@ -1021,19 +1020,13 @@ def check_pn(state, movers_all):
         for s in need:
             levels.setdefault(s, None)                  # no data: do not refetch every minute
     cands = [m for m in cands if levels.get(m["sym"])]
-    key = f"{now:%d %H}{now.minute >= 30}"              # 1-hour bars complete on the hour or the half hour
-    need = [m["sym"] for m in cands if hours.get(m["sym"], [None])[0] != key]
-    if need:
-        got = fetch_hour_pivots(need, now)
-        for s in need:
-            hours[s] = [key, got.get(s)]
     n_hit = 0
     for m in cands:
-        s, p_day, p60 = m["sym"], levels[m["sym"]]["P"], hours[m["sym"]][1]
-        if p60 and p_day > 0 and abs(p60 - p_day) / p_day * 100.0 <= PN_NEAR_PCT:
+        s, p_day, r1 = m["sym"], levels[m["sym"]]["P"], levels[m["sym"]]["R1"]
+        if p_day > 0 and (r1 - p_day) / p_day * 100.0 <= PN_R1_PCT:
             sent.append(s)                              # recorded first: a send problem must not cause a repeat storm
             n_hit += 1
-            send(pn_message(s, m, p_day, p60, m["price"], safe_ribbon(s, m["price"], now)))
+            send(pn_message(s, m, p_day, r1, m["price"], safe_ribbon(s, m["price"], now)))
     log(f"P-near check: candidates {len(cands)}, alerts {n_hit}")
 
 
