@@ -68,11 +68,11 @@ jobs:
           MIN_VOLUME: ${{ vars.MIN_VOLUME }}
           INCLUDE_OTC: ${{ vars.INCLUDE_OTC }}
           USE_FORMING_BAR: ${{ vars.USE_FORMING_BAR }}
-          # On: 〽️ weekly Pivot R1 (2026-12-11) and 🚩 previous 1-hour high (2026-12-17), both for +16% movers.
-          # To bring one back, change its "0" to "1".
-          WR1_ALERTS: "1"
+          # On (code defaults): 😎 daily Pivot P upward break and 📍 +16% with daily/1-hour P within 5% (2026-12-22).
+          # Off since 2026-12-22: 〽️ weekly Pivot R1 and 🚩 previous 1-hour high.  To bring one back, change its "0" to "1".
+          WR1_ALERTS: "0"
           WR1_MIN_CHANGE: "16"
-          PH_ALERTS: "1"
+          PH_ALERTS: "0"
           PH_MIN_CHANGE: "16"
           PH_DAYS: "10"
           PDH_ALERTS: "0"
