@@ -82,8 +82,8 @@ PN_ALERTS = env("PN_ALERTS", 1, int)              # alert: up >= PN_MIN_CHANGE a
 PN_MIN_CHANGE = env("PN_MIN_CHANGE", 16.0, float)
 PN_R1_PCT = env("PN_R1_PCT", 10.0, float)
 PB_ALERTS = env("PB_ALERTS", 1, int)              # alert: a stock that got the 👀/😎 alert pulls back between its daily P and 1-hour P
-CB_ALERTS = env("CB_ALERTS", 1, int)              # B alert: oversold WaveTrend up-cross ("big dot") + Heikin Ashi Supertrend Buy
-CB_INTERVAL_MIN = env("CB_INTERVAL_MIN", 15, int)  # chart used by the B alert, in minutes (5, 15, 30 or 60)
+CB_ALERTS = env("CB_ALERTS", 1, int)              # 🤩 alert: oversold WaveTrend up-cross ("big dot") + Heikin Ashi Supertrend Buy
+CB_INTERVAL_MIN = env("CB_INTERVAL_MIN", 60, int)  # chart used by the 🤩 alert, in minutes (5, 15, 30 or 60)
 CB_WINDOW = env("CB_WINDOW", 30, int)             # the dot and the Buy must be at most this many bars apart
 CB_DOT_LEVEL = env("CB_DOT_LEVEL", -60.0, float)  # the up-cross counts as a big dot when WT2 is at or below this
 MIN_AVG_VOL = env("MIN_AVG_VOL", 0, int)  # pre/post-market universe: 3-month avg volume floor (0 = none, 2026-12-03)
@@ -1071,7 +1071,7 @@ def check_pb(state, movers_all):
     else:
         for s, r in fetch_1m_rows(tracked).items():
             if r and (now - r[-1][0]).total_seconds() <= R2_MAX_AGE_SEC:   # no recent trade: never alert on a stale price
-                recent = [x for x in r if (now - x[0]).total_seconds() <= 180]
+                recent = [x for x in r if (now - x[0]).total_seconds() <= 180] or [r[-1]]  # last trade 3-4 min old
                 price_of[s] = (r[-1][4], min(x[3] for x in recent), max(x[2] for x in recent))
     n_hit = 0
     for s in tracked:
@@ -1091,7 +1091,7 @@ def check_pb(state, movers_all):
     log(f"pullback check: tracked {len(tracked)}, alerts {n_hit}")
 
 
-# ---------------------------------------------------------------- B: big dot + Buy (same rules as the TradingView script)
+# ---------------------------------------------------------------- 🤩: big dot + Buy (same rules as the TradingView script)
 def cb_signals(d):
     """Per completed bar: dot (WaveTrend up-cross at/below CB_DOT_LEVEL), buy (Heikin Ashi Supertrend 10/3 turns up),
     combo (the second of the two arrives within CB_WINDOW bars of the first)."""
@@ -1138,19 +1138,40 @@ def cb_signals(d):
     return pd.DataFrame({"dot": dot, "buy": buy, "combo": combo}, index=d.index)
 
 
+def cb_bar_end(t):
+    """When the bar starting at t (ET) closes, or None for a row that is not on the bar grid (Yahoo's live row).
+    1-hour bars start on the hour before and after the regular session and at :30 inside it (09:30, 10:30, ...),
+    so the 09:00 and 15:30 bars are only half an hour long."""
+    n = CB_INTERVAL_MIN
+    step = timedelta(minutes=n)
+    if t.second:
+        return None
+    if n != 60:
+        return t + step if t.minute % n == 0 else None
+    regular = 570 <= t.hour * 60 + t.minute < 960
+    if t.minute != (30 if regular else 0):
+        return None
+    if not regular and t.hour == 9:
+        return t + timedelta(minutes=30)
+    if regular and t.hour == 15:
+        return t + timedelta(minutes=30)
+    return t + step
+
+
 def cb_state(d, now):
-    """The B signal on one of the last two completed bars of today's session, or None."""
+    """The signal on one of the last two completed bars of today's session, or None."""
     step = timedelta(minutes=CB_INTERVAL_MIN)
     d = d.copy()
     d.index = d.index.tz_convert(ET)
-    # completed bars only; Yahoo can append a live row that is not on the bar grid
-    d = d[[t + step <= now and t.minute % CB_INTERVAL_MIN == 0 for t in d.index]]
+    ends = [cb_bar_end(t) for t in d.index]
+    keep = [e is not None and e <= now for e in ends]  # completed bars only
+    d, ends = d[keep], [e for e, k in zip(ends, keep) if k]
     if len(d) < MIN_BARS:
         return None
     sig = cb_signals(d)
     for i in (len(d) - 1, len(d) - 2):
         t = d.index[i]
-        if not sig["combo"].iloc[i] or trading_date(t) != trading_date(now) or now - (t + step) > 2 * step:
+        if not sig["combo"].iloc[i] or trading_date(t) != trading_date(now) or now - ends[i] > step:
             continue                                   # no signal, or too old to be news (e.g. right after a restart)
         upto = sig.iloc[: i + 1]
         return {"price": float(d["Close"].iloc[i]), "bar": t,
@@ -1160,7 +1181,8 @@ def cb_state(d, now):
 
 def cb_message(sym, info, st):
     chg = info.get("chg")
-    return (f"B <b>{sym}</b> 점+Buy · {CB_INTERVAL_MIN}분봉" + (f" (당일 +{chg:.1f}%)" if chg is not None else "") + "\n"
+    bar = "1시간봉" if CB_INTERVAL_MIN == 60 else f"{CB_INTERVAL_MIN}분봉"
+    return (f"🤩 <b>{sym}</b> 점+Buy · {bar}" + (f" (당일 +{chg:.1f}%)" if chg is not None else "") + "\n"
             f"💵 <b>${fmt_px(st['price'])}</b> · 점 {st['dot']:%m/%d %H:%M} · Buy {st['buy']:%m/%d %H:%M} ET\n"
             f"{info.get('name') or ''}\n{link(sym)}")
 
@@ -1173,16 +1195,18 @@ def check_cb(state):
     sent = state.setdefault("cb_sent", [])
     slots = state.setdefault("cb_slot", {})
     now = datetime.now(ET)
-    # bars only change when one closes: read once at the close and once 2 minutes later (late data)
+    # bars only change when one closes: read once at the close and once 2 minutes later (late data).
+    # 1-hour bars close on the hour or the half hour, so they are read on the half-hour grid.
     n = CB_INTERVAL_MIN
-    key = f"{now:%d %H} {(now.minute % 60) // n} {now.minute % n >= 2}"
+    grid = min(n, 30)
+    key = f"{now:%d %H} {now.minute // grid} {now.minute % grid >= 2}"
     syms = [s for s in watch if s not in sent and slots.get(s) != key]
     if not syms:
         return
     n_hit = n_data = 0
     for k in range(0, len(syms), 40):
         chunk = syms[k : k + 40]
-        raw = yf.download(chunk, period="1mo", interval=f"{n}m", prepost=bool(PREPOST), group_by="ticker",
+        raw = yf.download(chunk, period="3mo" if n == 60 else "1mo", interval=f"{n}m", prepost=bool(PREPOST), group_by="ticker",
                           auto_adjust=False, threads=False, progress=False)
         if raw is None or raw.empty:
             continue
@@ -1203,7 +1227,7 @@ def check_cb(state):
                 sent.append(s)                          # recorded first: a send problem must not cause a repeat storm
                 n_hit += 1
                 send(cb_message(s, watch[s], st))
-    log(f"B check: {len(syms)} symbols, data for {n_data}, alerts {n_hit}")
+    log(f"dot+Buy check ({n}m): {len(syms)} symbols, data for {n_data}, alerts {n_hit}")
 
 
 # ---------------------------------------------------------------- your own tickers (typed in Telegram) -> 3m "5H" breakout
@@ -1465,7 +1489,7 @@ def cycle(state):
         try:
             check_cb(state)
         except Exception as e:                  # never let this check stop the main alerts
-            log(f"B check failed: {e!r}")
+            log(f"dot+Buy check failed: {e!r}")
     if not watch or not KINETIC_ALERTS:
         return
 
