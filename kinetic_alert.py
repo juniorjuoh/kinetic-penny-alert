@@ -81,7 +81,7 @@ PV_NEAR_PCT = env("PV_NEAR_PCT", 5.0, float)      # |1-hour P - daily P| within 
 PN_ALERTS = env("PN_ALERTS", 1, int)              # alert: up >= PN_MIN_CHANGE and the Pivot R1 within PN_R1_PCT % above the Pivot P
 PN_MIN_CHANGE = env("PN_MIN_CHANGE", 16.0, float)
 PN_R1_PCT = env("PN_R1_PCT", 10.0, float)
-PB_ALERTS = env("PB_ALERTS", 1, int)              # alert: a stock that got the 👀/😎 alert pulls back between its daily P and 1-hour P
+PB_ALERTS = env("PB_ALERTS", 0, int)              # off since 2026-12-25 (1 = on).  alert: a stock that got the 👀/😎 alert pulls back between its daily P and 1-hour P
 CB_ALERTS = env("CB_ALERTS", 1, int)              # 🤩 alert: oversold WaveTrend up-cross ("big dot") + Heikin Ashi Supertrend Buy
 CB_INTERVAL_MIN = env("CB_INTERVAL_MIN", 60, int)  # chart used by the 🤩 alert, in minutes (5, 15, 30 or 60)
 CB_WINDOW = env("CB_WINDOW", 30, int)             # the dot and the Buy must be at most this many bars apart
@@ -1138,6 +1138,31 @@ def cb_signals(d):
     return pd.DataFrame({"dot": dot, "buy": buy, "combo": combo}, index=d.index)
 
 
+def cb_choch(d, n=5):
+    """The bullish CHoCH line as of the last bar of d (swing = n bars each side, break on a close):
+    (level, "대기") while the structure is down and that swing high is still unbroken,
+    (level, "돌파") once the structure has turned up through it, None when there is no such line."""
+    h, l, c = (d[k].to_numpy(float) for k in ("High", "Low", "Close"))
+    hi = lo = broken = None
+    trend = 0
+    for i in range(len(d)):
+        j = i - n                                      # a swing is confirmed n bars later
+        if j >= n:
+            if h[j] == h[j - n : i + 1].max():
+                hi = h[j]
+            if l[j] == l[j - n : i + 1].min():
+                lo = l[j]
+        if hi is not None and c[i] > hi:
+            if trend == -1:
+                broken = hi
+            trend, hi = 1, None
+        if lo is not None and c[i] < lo:
+            trend, lo = -1, None
+    if trend == -1:
+        return None if hi is None else (float(hi), "대기")
+    return None if trend == 0 or broken is None else (float(broken), "돌파")
+
+
 def cb_bar_end(t):
     """When the bar starting at t (ET) closes, or None for a row that is not on the bar grid (Yahoo's live row).
     1-hour bars start on the hour before and after the regular session and at :30 inside it (09:30, 10:30, ...),
@@ -1173,17 +1198,16 @@ def cb_state(d, now):
         t = d.index[i]
         if not sig["combo"].iloc[i] or trading_date(t) != trading_date(now) or now - ends[i] > step:
             continue                                   # no signal, or too old to be news (e.g. right after a restart)
-        upto = sig.iloc[: i + 1]
-        return {"price": float(d["Close"].iloc[i]), "bar": t,
-                "dot": upto.index[upto["dot"]][-1], "buy": upto.index[upto["buy"]][-1]}
+        return {"price": float(d["Close"].iloc[i]), "bar": t, "choch": cb_choch(d.iloc[: i + 1])}
     return None
 
 
 def cb_message(sym, info, st):
     chg = info.get("chg")
     bar = "1시간봉" if CB_INTERVAL_MIN == 60 else f"{CB_INTERVAL_MIN}분봉"
-    return (f"🤩 <b>{sym}</b> 점+Buy · {bar}" + (f" (당일 +{chg:.1f}%)" if chg is not None else "") + "\n"
-            f"💵 <b>${fmt_px(st['price'])}</b> · 점 {st['dot']:%m/%d %H:%M} · Buy {st['buy']:%m/%d %H:%M} ET\n"
+    choch = f"${fmt_px(st['choch'][0])} ({st['choch'][1]})" if st["choch"] else "-"
+    return (f"🤩 <b>{sym}</b> · + Buy · {bar}" + (f" (당일 +{chg:.1f}%)" if chg is not None else "") + "\n"
+            f"💵 <b>${fmt_px(st['price'])}</b> · CHoCh {choch}\n"
             f"{info.get('name') or ''}\n{link(sym)}")
 
 
