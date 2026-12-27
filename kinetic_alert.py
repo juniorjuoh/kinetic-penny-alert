@@ -75,10 +75,10 @@ GMMA_SHORT, GMMA_LONG = (3, 5, 8, 10, 12, 15), (30, 35, 40, 45, 50, 60)  # 1-hou
 PH_ALERTS = env("PH_ALERTS", 1, int)              # alert: up >= PH_MIN_CHANGE and price at/above the previous 1-hour high
 PH_MIN_CHANGE = env("PH_MIN_CHANGE", 16.0, float)
 PH_DAYS = env("PH_DAYS", 10, int)                 # "previous high" = highest 1-hour bar of this many trading days before today
-PV_ALERTS = env("PV_ALERTS", 1, int)              # alert: up >= PV_MIN_CHANGE, price breaks the daily Pivot P upward, 1-hour P near it
+PV_ALERTS = env("PV_ALERTS", 0, int)              # off since 2026-12-28 (1 = on).  alert: up >= PV_MIN_CHANGE, price breaks the daily Pivot P upward, 1-hour P near it
 PV_MIN_CHANGE = env("PV_MIN_CHANGE", 16.0, float)
 PV_NEAR_PCT = env("PV_NEAR_PCT", 5.0, float)      # |1-hour P - daily P| within this % of the daily P
-PN_ALERTS = env("PN_ALERTS", 1, int)              # alert: up >= PN_MIN_CHANGE and the Pivot R1 within PN_R1_PCT % above the Pivot P
+PN_ALERTS = env("PN_ALERTS", 0, int)              # off since 2026-12-28 (1 = on).  alert: up >= PN_MIN_CHANGE and the Pivot R1 within PN_R1_PCT % above the Pivot P
 PN_MIN_CHANGE = env("PN_MIN_CHANGE", 16.0, float)
 PN_R1_PCT = env("PN_R1_PCT", 10.0, float)
 PB_ALERTS = env("PB_ALERTS", 0, int)              # off since 2026-12-25 (1 = on).  alert: a stock that got the 👀/😎 alert pulls back between its daily P and 1-hour P
@@ -86,6 +86,8 @@ CB_ALERTS = env("CB_ALERTS", 1, int)              # 🤩 alert: oversold WaveTre
 CB_INTERVAL_MIN = env("CB_INTERVAL_MIN", 60, int)  # chart used by the 🤩 alert, in minutes (5, 15, 30 or 60)
 CB_WINDOW = env("CB_WINDOW", 30, int)             # the dot and the Buy must be at most this many bars apart
 CB_DOT_LEVEL = env("CB_DOT_LEVEL", -60.0, float)  # the up-cross counts as a big dot when WT2 is at or below this
+DIP_ALERTS = env("DIP_ALERTS", 1, int)            # 🎯 alert: a stock that got the 🤩 alert comes back down to the daily Pivot P
+DIP_P_PCT = env("DIP_P_PCT", 3.0, float)          # it fires this % above P, leaving time to place an order at P
 MIN_AVG_VOL = env("MIN_AVG_VOL", 0, int)  # pre/post-market universe: 3-month avg volume floor (0 = none, 2026-12-03)
 MIN_EXT_VOLUME = env("MIN_EXT_VOLUME", 50_000, int)  # pre-market volume floor (only if Yahoo reports it)
 MIN_BARS = 60
@@ -1254,6 +1256,53 @@ def check_cb(state):
     log(f"dot+Buy check ({n}m): {len(syms)} symbols, data for {n_data}, alerts {n_hit}")
 
 
+# ---------------------------------------------------------------- 🎯 pullback to the daily Pivot after a 🤩
+def dip_message(sym, info, p_day, price):
+    return (f"🎯 <b>{sym}</b> · 눌림 · 일봉 P\n"
+            f"💵 <b>${fmt_px(price)}</b> · P <b>${fmt_px(p_day)}</b>\n"
+            f"{info.get('name') or ''}\n{link(sym)}")
+
+
+def check_dip(state):
+    """Stocks that got the 🤩 alert today: alert once when the price comes back down to DIP_P_PCT % above the daily
+    Pivot P.  The price has to be seen above that line first; only trades after that moment count as the pullback."""
+    sent = state.setdefault("dip_sent", [])
+    armed = state.setdefault("dip_armed", {})           # sym -> when it was first seen above the line
+    levels = state.setdefault("dip_levels", {})
+    tracked = [s for s in state.get("cb_sent", []) if s not in sent]
+    if not tracked:
+        return
+    need = [s for s in tracked if s not in levels]
+    if need:
+        got = fetch_day_pivots(need)
+        for s in need:
+            if s in got:
+                levels[s] = got[s]                      # a stock without data is tried again next time
+    tracked = [s for s in tracked if s in levels and levels[s]["P"] > 0]
+    if not tracked:
+        return
+    rows = fetch_1m_rows(tracked)
+    now = datetime.now(ET)
+    n_hit = 0
+    for s in tracked:
+        r = rows.get(s)
+        if not r or (now - r[-1][0]).total_seconds() > R2_MAX_AGE_SEC:
+            continue                                    # no recent trade: never alert on a stale price
+        price, p_day = r[-1][4], levels[s]["P"]
+        line = p_day * (1 + DIP_P_PCT / 100)
+        if s not in armed:
+            if price > line:
+                armed[s] = now.isoformat()
+            continue
+        since = datetime.fromisoformat(armed[s])
+        low = min([price] + [x[3] for x in r if x[0] > since and (now - x[0]).total_seconds() <= 180])
+        if low <= line:
+            sent.append(s)                              # recorded first: a send problem must not cause a repeat storm
+            n_hit += 1
+            send(dip_message(s, state["watch"].get(s, {}), p_day, price))
+    log(f"pullback-to-P check: tracked {len(tracked)}, alerts {n_hit}")
+
+
 # ---------------------------------------------------------------- your own tickers (typed in Telegram) -> 3m "5H" breakout
 TICKER_RE = re.compile(r"^\$?([A-Za-z]{1,5}(?:[.\-][A-Za-z]{1,2})?)$")
 REMOVE_WORDS = {"삭제", "제거", "remove", "del", "delete", "rm"}
@@ -1514,6 +1563,11 @@ def cycle(state):
             check_cb(state)
         except Exception as e:                  # never let this check stop the main alerts
             log(f"dot+Buy check failed: {e!r}")
+    if DIP_ALERTS:
+        try:
+            check_dip(state)
+        except Exception as e:                  # never let this check stop the main alerts
+            log(f"pullback-to-P check failed: {e!r}")
     if not watch or not KINETIC_ALERTS:
         return
 
