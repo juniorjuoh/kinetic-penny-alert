@@ -78,7 +78,7 @@ PH_DAYS = env("PH_DAYS", 10, int)                 # "previous high" = highest 1-
 PV_ALERTS = env("PV_ALERTS", 0, int)              # off since 2026-12-28 (1 = on).  alert: up >= PV_MIN_CHANGE, price breaks the daily Pivot P upward, 1-hour P near it
 PV_MIN_CHANGE = env("PV_MIN_CHANGE", 16.0, float)
 PV_NEAR_PCT = env("PV_NEAR_PCT", 5.0, float)      # |1-hour P - daily P| within this % of the daily P
-PN_ALERTS = env("PN_ALERTS", 0, int)              # off since 2026-12-28 (1 = on).  alert: up >= PN_MIN_CHANGE and the Pivot R1 within PN_R1_PCT % above the Pivot P
+PN_ALERTS = env("PN_ALERTS", 1, int)              # 👀 (0 = off).  alert: up >= PN_MIN_CHANGE and the Pivot R1 within PN_R1_PCT % above the Pivot P
 PN_MIN_CHANGE = env("PN_MIN_CHANGE", 16.0, float)
 PN_R1_PCT = env("PN_R1_PCT", 10.0, float)
 PB_ALERTS = env("PB_ALERTS", 0, int)              # off since 2026-12-25 (1 = on).  alert: a stock that got the 👀/😎 alert pulls back between its daily P and 1-hour P
