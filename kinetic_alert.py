@@ -88,6 +88,11 @@ CB_WINDOW = env("CB_WINDOW", 30, int)             # the dot and the Buy must be 
 CB_DOT_LEVEL = env("CB_DOT_LEVEL", -60.0, float)  # the up-cross counts as a big dot when WT2 is at or below this
 DIP_ALERTS = env("DIP_ALERTS", 1, int)            # 🎯 alert: a stock that got the 🤩 alert comes back down to the daily Pivot P
 DIP_P_PCT = env("DIP_P_PCT", 3.0, float)          # it fires this % above P, leaving time to place an order at P
+EMA_ALERTS = env("EMA_ALERTS", 1, int)            # 🔄 alert: an alerted stock's 3-minute EMA 8 crosses back above EMA 21
+EMA_FAST = env("EMA_FAST", 8, int)
+EMA_SLOW = env("EMA_SLOW", 21, int)
+EMA_MIN_BELOW = env("EMA_MIN_BELOW", 3, int)      # the pullback: this many 3-minute bars with EMA 8 at or below EMA 21
+EMA_MAX_AGE_SEC = env("EMA_MAX_AGE_SEC", 360, int)  # a cross older than this (from the bar's close) is not sent
 MIN_AVG_VOL = env("MIN_AVG_VOL", 0, int)  # pre/post-market universe: 3-month avg volume floor (0 = none, 2026-12-03)
 MIN_EXT_VOLUME = env("MIN_EXT_VOLUME", 50_000, int)  # pre-market volume floor (only if Yahoo reports it)
 MIN_BARS = 60
@@ -537,11 +542,11 @@ def fmt_px(x):
     return f"{x:.4f}" if x < 1 else f"{x:.2f}"
 
 
-def fetch_1m_rows(symbols):
+def fetch_1m_rows(symbols, period="1d"):
     out = {}
     for k in range(0, len(symbols), 40):
         chunk = symbols[k : k + 40]
-        raw = yf.download(chunk, period="1d", interval="1m", prepost=bool(PREPOST), group_by="ticker",
+        raw = yf.download(chunk, period=period,interval="1m", prepost=bool(PREPOST), group_by="ticker",
                           auto_adjust=False, threads=False, progress=False)
         if raw is None or raw.empty:
             continue
@@ -1303,6 +1308,62 @@ def check_dip(state):
     log(f"pullback-to-P check: tracked {len(tracked)}, alerts {n_hit}")
 
 
+# ---------------------------------------------------------------- 🔄 8 EMA back above 21 EMA after a pullback (3-minute chart)
+def ema_cross(rows, since, now):
+    """rows = 1-minute rows over several days (warm-up for the averages).  A hit is a completed 3-minute bar, closing
+    after `since` and within the last EMA_MAX_AGE_SEC, on which EMA 8 closes above EMA 21 after at least EMA_MIN_BELOW
+    bars at or below it (the pullback), and EMA 8 is still above on the latest completed bar.
+    Returns {"bar", "ema8", "ema21"} or None."""
+    done = [b for b in bars_3m(rows) if b["t"] + timedelta(minutes=3) <= now]
+    if len(done) < 2 * EMA_SLOW:
+        return None
+    closes = pd.Series([b["c"] for b in done])
+    fast, slow = (closes.ewm(span=n, adjust=False).mean().tolist() for n in (EMA_FAST, EMA_SLOW))
+    if fast[-1] <= slow[-1]:
+        return None
+    for i in (len(done) - 1, len(done) - 2):
+        end = done[i]["t"] + timedelta(minutes=3)
+        if end <= since or (now - end).total_seconds() > EMA_MAX_AGE_SEC:
+            continue
+        if fast[i] > slow[i] and all(fast[i - k] <= slow[i - k] for k in range(1, EMA_MIN_BELOW + 1)):
+            return {"bar": done[i]["t"], "ema8": fast[i], "ema21": slow[i]}
+    return None
+
+
+def ema_message(sym, info, mark, price, ema21):
+    return (f"🔄 <b>{sym}</b> · 눌림 후 8/21 EMA 돌파 · 3분봉\n"
+            f"💵 <b>${fmt_px(price)}</b> · 21EMA <b>${fmt_px(ema21)}</b> · {mark} 종목\n"
+            f"{info.get('name') or ''}\n{link(sym)}")
+
+
+def check_ema(state):
+    """Stocks that got the 👀 / 😎 / 🤩 alert today: alert once when EMA 8 crosses back above EMA 21 on the 3-minute
+    chart after that alert.  Overnight there are no 1-minute bars, so nothing is judged then."""
+    sent = state.setdefault("ema_sent", [])
+    since = state.setdefault("ema_since", {})           # sym -> when its first alert was seen
+    source = {}
+    for key, mark in (("pn_sent", "👀"), ("pv_sent", "😎"), ("cb_sent", "🤩")):
+        for s in state.get(key, []):
+            source[s] = mark
+    now = datetime.now(ET)
+    tracked = [s for s in source if s not in sent]
+    for s in tracked:
+        since.setdefault(s, now.isoformat())
+    if not tracked or market_phase() == "overnight":
+        return
+    rows = fetch_1m_rows(tracked, period="5d")
+    now = datetime.now(ET)
+    n_hit = 0
+    for s in tracked:
+        r = rows.get(s)
+        hit = ema_cross(r, datetime.fromisoformat(since[s]), now) if r else None
+        if hit:
+            sent.append(s)                              # recorded first: a send problem must not cause a repeat storm
+            n_hit += 1
+            send(ema_message(s, state["watch"].get(s, {}), source[s], r[-1][4], hit["ema21"]))
+    log(f"8/21 EMA check: tracked {len(tracked)}, data for {sum(1 for s in tracked if s in rows)}, alerts {n_hit}")
+
+
 # ---------------------------------------------------------------- your own tickers (typed in Telegram) -> 3m "5H" breakout
 TICKER_RE = re.compile(r"^\$?([A-Za-z]{1,5}(?:[.\-][A-Za-z]{1,2})?)$")
 REMOVE_WORDS = {"삭제", "제거", "remove", "del", "delete", "rm"}
@@ -1568,6 +1629,11 @@ def cycle(state):
             check_dip(state)
         except Exception as e:                  # never let this check stop the main alerts
             log(f"pullback-to-P check failed: {e!r}")
+    if EMA_ALERTS:
+        try:
+            check_ema(state)
+        except Exception as e:                  # never let this check stop the main alerts
+            log(f"8/21 EMA check failed: {e!r}")
     if not watch or not KINETIC_ALERTS:
         return
 
