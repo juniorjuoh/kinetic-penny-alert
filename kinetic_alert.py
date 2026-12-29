@@ -78,21 +78,24 @@ PH_DAYS = env("PH_DAYS", 10, int)                 # "previous high" = highest 1-
 PV_ALERTS = env("PV_ALERTS", 0, int)              # off since 2026-12-28 (1 = on).  alert: up >= PV_MIN_CHANGE, price breaks the daily Pivot P upward, 1-hour P near it
 PV_MIN_CHANGE = env("PV_MIN_CHANGE", 16.0, float)
 PV_NEAR_PCT = env("PV_NEAR_PCT", 5.0, float)      # |1-hour P - daily P| within this % of the daily P
-PN_ALERTS = env("PN_ALERTS", 1, int)              # 👀 (0 = off).  alert: up >= PN_MIN_CHANGE and the Pivot R1 within PN_R1_PCT % above the Pivot P
+PN_ALERTS = env("PN_ALERTS", 0, int)              # 👀 off since 2026-12-29 (1 = on).  alert: up >= PN_MIN_CHANGE and the Pivot R1 within PN_R1_PCT % above the Pivot P
 PN_MIN_CHANGE = env("PN_MIN_CHANGE", 16.0, float)
 PN_R1_PCT = env("PN_R1_PCT", 10.0, float)
 PB_ALERTS = env("PB_ALERTS", 0, int)              # off since 2026-12-25 (1 = on).  alert: a stock that got the 👀/😎 alert pulls back between its daily P and 1-hour P
-CB_ALERTS = env("CB_ALERTS", 1, int)              # 🤩 alert: oversold WaveTrend up-cross ("big dot") + Heikin Ashi Supertrend Buy
+CB_ALERTS = env("CB_ALERTS", 0, int)              # off since 2026-12-29 (1 = on).  🤩 alert: oversold WaveTrend up-cross ("big dot") + Heikin Ashi Supertrend Buy
 CB_INTERVAL_MIN = env("CB_INTERVAL_MIN", 60, int)  # chart used by the 🤩 alert, in minutes (5, 15, 30 or 60)
 CB_WINDOW = env("CB_WINDOW", 30, int)             # the dot and the Buy must be at most this many bars apart
 CB_DOT_LEVEL = env("CB_DOT_LEVEL", -60.0, float)  # the up-cross counts as a big dot when WT2 is at or below this
-DIP_ALERTS = env("DIP_ALERTS", 1, int)            # 🎯 alert: a stock that got the 🤩 alert comes back down to the daily Pivot P
+DIP_ALERTS = env("DIP_ALERTS", 0, int)            # off since 2026-12-29 (1 = on).  🎯 alert: a stock that got the 🤩 alert comes back down to the daily Pivot P
 DIP_P_PCT = env("DIP_P_PCT", 3.0, float)          # it fires this % above P, leaving time to place an order at P
-EMA_ALERTS = env("EMA_ALERTS", 1, int)            # 🔄 alert: an alerted stock's 3-minute EMA 8 crosses back above EMA 21
+EMA_ALERTS = env("EMA_ALERTS", 0, int)            # off since 2026-12-29 (1 = on).  🔄 alert: an alerted stock's 3-minute EMA 8 crosses back above EMA 21
 EMA_FAST = env("EMA_FAST", 8, int)
 EMA_SLOW = env("EMA_SLOW", 21, int)
 EMA_MIN_BELOW = env("EMA_MIN_BELOW", 3, int)      # the pullback: this many 3-minute bars with EMA 8 at or below EMA 21
 EMA_MAX_AGE_SEC = env("EMA_MAX_AGE_SEC", 360, int)  # a cross older than this (from the bar's close) is not sent
+TP_ALERTS = env("TP_ALERTS", 1, int)                # ⚡ alert: yesterday's last 10m and 60m Pivots close together, and up TP_MIN_CHANGE today
+TP_MIN_CHANGE = env("TP_MIN_CHANGE", 15.0, float)
+TP_NEAR_PCT = env("TP_NEAR_PCT", 5.0, float)        # "close together" = the two Pivots differ by at most this %
 MIN_AVG_VOL = env("MIN_AVG_VOL", 0, int)  # pre/post-market universe: 3-month avg volume floor (0 = none, 2026-12-03)
 MIN_EXT_VOLUME = env("MIN_EXT_VOLUME", 50_000, int)  # pre-market volume floor (only if Yahoo reports it)
 MIN_BARS = 60
@@ -1365,6 +1368,89 @@ def check_ema(state):
 
 
 # ---------------------------------------------------------------- your own tickers (typed in Telegram) -> 3m "5H" breakout
+# ---------------------------------------------------------------- ⚡ 10m / 60m Pivots close together, then +15%
+def session_pivots(d):
+    """(P of the last 10-minute bar, P of the last 60-minute bar) of one regular session, from its 5-minute bars
+    (index in ET).  10-minute bars sit on the clock, 60-minute bars start at 09:30 as on a regular-hours chart; a bar
+    without trades does not exist, so "last" is the last one that traded."""
+    mins = np.asarray(d.index.hour * 60 + d.index.minute) - 570
+    out = []
+    for n in (10, 60):
+        key = mins // n
+        b = d[key == key[-1]]
+        out.append((float(b["High"].max()) + float(b["Low"].min()) + float(b["Close"].iloc[-1])) / 3.0)
+    return out
+
+
+def fetch_close_pivots(symbols):
+    """The two Pivots the chart shows before the open: from the last regular session before today's trading date."""
+    out = {}
+    today = trading_date()
+    for k in range(0, len(symbols), 40):
+        chunk = symbols[k : k + 40]
+        raw = yf.download(chunk, period="5d", interval="5m", prepost=False, group_by="ticker",
+                          auto_adjust=False, threads=False, progress=False)
+        if raw is None or raw.empty:
+            continue
+        if isinstance(raw.columns, pd.MultiIndex):
+            present = set(raw.columns.get_level_values(0))
+            frames = {s: raw[s] for s in chunk if s in present}
+        else:
+            frames = {chunk[0]: raw}
+        for s, d in frames.items():
+            d = d.dropna(subset=["Close"])
+            if d.empty:
+                continue
+            d.index = d.index.tz_convert(ET)
+            d = d[[x < today for x in d.index.date]]
+            if d.empty:
+                continue
+            day = d.index.date[-1]
+            p10, p60 = session_pivots(d[d.index.date == day])
+            if p10 > 0 and p60 > 0:
+                out[s] = {"date": day.isoformat(), "p10": p10, "p60": p60, "close": float(d["Close"].iloc[-1])}
+    return out
+
+
+def tp_message(sym, info, lv, price):
+    night = "🌙 " if info.get("ts") else ""
+    gap = (max(lv["p10"], lv["p60"]) / min(lv["p10"], lv["p60"]) - 1) * 100
+    return (f"{night}⚡ <b>{sym}</b> 당일 +{info['chg']:.1f}%\n"
+            f"🧱 10분 P <b>${fmt_px(lv['p10'])}</b> · 60분 P <b>${fmt_px(lv['p60'])}</b> ({gap:.1f}%) · "
+            f"💵 <b>${fmt_px(price)}</b>\n{info.get('name') or ''}\n{link(sym)}")
+
+
+def check_tp(state, movers_all):
+    """Watch = stocks whose 10-minute and 60-minute Pivots at yesterday's close were within TP_NEAR_PCT % of each
+    other; alert once per day when such a stock is up TP_MIN_CHANGE % or more.  Only movers need to be looked up."""
+    sent = state.setdefault("tp_sent", [])
+    levels = state.setdefault("tp_levels", {})
+    now = datetime.now(ET)
+    cands = [m for m in movers_all if m["sym"] not in sent and (m.get("chg") or 0) >= TP_MIN_CHANGE and m.get("price")]
+    if not cands:
+        return
+    need = [m["sym"] for m in cands if m["sym"] not in levels]
+    if need:
+        levels.update(fetch_close_pivots(need))
+        for s in need:
+            levels.setdefault(s, None)                  # no data: do not refetch every minute
+    n_hit = 0
+    for m in cands:
+        s, lv = m["sym"], levels.get(m["sym"])
+        if not lv:
+            continue
+        if m.get("ts") and (now - datetime.fromisoformat(m["ts"])).total_seconds() > R2_MAX_AGE_SEC:
+            continue                                    # overnight: never alert on a stale price
+        # Yahoo keeps showing yesterday's % change for a stock that has not traded yet today: measure it ourselves
+        if m["price"] < lv["close"] * (1 + TP_MIN_CHANGE / 100):
+            continue
+        if (max(lv["p10"], lv["p60"]) / min(lv["p10"], lv["p60"]) - 1) * 100 <= TP_NEAR_PCT:
+            sent.append(s)                              # recorded first: a send problem must not cause a repeat storm
+            n_hit += 1
+            send(tp_message(s, m, lv, m["price"]))
+    log(f"10m/60m Pivot check: candidates {len(cands)}, alerts {n_hit}")
+
+
 TICKER_RE = re.compile(r"^\$?([A-Za-z]{1,5}(?:[.\-][A-Za-z]{1,2})?)$")
 REMOVE_WORDS = {"삭제", "제거", "remove", "del", "delete", "rm"}
 LIST_WORDS = {"목록", "리스트", "list", "상태"}
@@ -1553,7 +1639,7 @@ def cycle(state):
     try:
         movers_all = find_movers(min([MIN_CHANGE] + [PDH_MIN_CHANGE] * bool(PDH_ALERTS) + [WR1_MIN_CHANGE] * bool(WR1_ALERTS)
                                       + [PH_MIN_CHANGE] * bool(PH_ALERTS) + [PV_MIN_CHANGE] * bool(PV_ALERTS)
-                                      + [PN_MIN_CHANGE] * bool(PN_ALERTS)))
+                                      + [PN_MIN_CHANGE] * bool(PN_ALERTS) + [TP_MIN_CHANGE] * bool(TP_ALERTS)))
     except Exception as e:  # keep running on transient Yahoo errors
         log(f"screener failed: {e!r}")
         movers_all = []
@@ -1614,6 +1700,11 @@ def cycle(state):
             check_pn(state, movers_all)
         except Exception as e:                  # never let this check stop the main alerts
             log(f"P-near check failed: {e!r}")
+    if TP_ALERTS:
+        try:
+            check_tp(state, movers_all)
+        except Exception as e:                  # never let this check stop the main alerts
+            log(f"10m/60m Pivot check failed: {e!r}")
     if PB_ALERTS:
         try:
             check_pb(state, movers_all)
