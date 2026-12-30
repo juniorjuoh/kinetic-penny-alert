@@ -1482,9 +1482,46 @@ def break_state(d, since, now):
     return None
 
 
-def break_message(sym, ent, close, level, base):
+def news_since(now):
+    """16:00 ET of the last weekday before now's trading date: news from then on counts as today's."""
+    d = trading_date(now) - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return datetime(d.year, d.month, d.day, 16, tzinfo=ET)
+
+
+# headline words: good = something concrete happened; bad = dilution, listing or legal trouble (wins over good)
+NEWS_GOOD_RE = re.compile(
+    r"\b(contract|subcontract|agreement|award(s|ed)?|purchase orders?|secures?d?|wins?|won|partnership|partners with|"
+    r"collaboration|acquires?d?|to be acquired|merger|approv(al|ed|es)|clearance|cleared|patent|prevails?|"
+    r"record (revenue|sales|quarter|results)|raises? guidance|profitab(le|ility)|positive|repurchase|buyback|"
+    r"strategic investment|regains?|regained)\b", re.I)
+NEWS_BAD_RE = re.compile(
+    r"offering|registered direct|private placement|securities purchase|sales agreement|at-the-market|\bpric(ed|ing)\b|"
+    r"warrant|dilut|reverse (stock )?split|share consolidation|delist|deficiency|non-?compliance|investigat|class action|"
+    r"investor alert|bankrupt|chapter 11|going concern|\bmiss(es|ed)\b|downgrade|terminat|suspen(d|sion)|resign|"
+    r"non-binding|letter of intent|inducement", re.I)
+
+
+def has_good_news(sym):
+    """True when Yahoo lists good news about this stock (not a market round-up) since the last regular close: at
+    least one headline with a NEWS_GOOD_RE word and none with a NEWS_BAD_RE word."""
+    try:
+        news = yf.Search(sym, max_results=1, news_count=10).news or []
+    except Exception as e:                          # no tag rather than no alert
+        log(f"{sym} news lookup failed: {type(e).__name__}")
+        return False
+    since = news_since(datetime.now(ET)).timestamp()
+    titles = [n.get("title") or "" for n in news
+              if sym in (n.get("relatedTickers") or []) and len(n["relatedTickers"]) <= 2
+              and (n.get("providerPublishTime") or 0) >= since]
+    return any(NEWS_GOOD_RE.search(t) for t in titles) and not any(NEWS_BAD_RE.search(t) for t in titles)
+
+
+def break_message(sym, ent, close, level, base, news=False):
     day = f" · 당일 {(close / base - 1) * 100:+.1f}%" if base else ""
-    return (f"⚡ <b>{sym}</b> 10분봉 {TP_BREAK_BARS}봉 돌파{day}\n"
+    tag = " · News ❤️" if news else ""
+    return (f"⚡ <b>{sym}</b> 10분봉 {TP_BREAK_BARS}봉 돌파{day}{tag}\n"
             f"💵 <b>${fmt_px(close)}</b> · 돌파선 <b>${fmt_px(level)}</b>\n{ent.get('name') or ''}\n{link(sym)}")
 
 
@@ -1527,7 +1564,7 @@ def check_break(state):
                 sent.append(s)                              # recorded first: a send problem must not cause a repeat storm
                 n_hit += 1
                 base = (state.get("tp_levels", {}).get(s) or {}).get("close")
-                send(break_message(s, watching[s], hit[1], hit[2], base))
+                send(break_message(s, watching[s], hit[1], hit[2], base, has_good_news(s)))
     log(f"10m breakout check: watching {len(watching)}, read {len(syms)}, data for {n_data}, alerts {n_hit}")
 
 
