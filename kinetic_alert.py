@@ -96,6 +96,9 @@ EMA_MAX_AGE_SEC = env("EMA_MAX_AGE_SEC", 360, int)  # a cross older than this (f
 TP_ALERTS = env("TP_ALERTS", 1, int)                # ⚡ alert: yesterday's last 10m and 60m Pivots close together, and up TP_MIN_CHANGE today
 TP_MIN_CHANGE = env("TP_MIN_CHANGE", 15.0, float)
 TP_NEAR_PCT = env("TP_NEAR_PCT", 5.0, float)        # "close together" = the two Pivots differ by at most this %
+TP_BREAK = env("TP_BREAK", 1, int)                  # 1 = ⚡ stocks are only watched; the message goes out on the 10-minute breakout
+TP_BREAK_BARS = env("TP_BREAK_BARS", 3, int)        # breakout = a 10-minute close above the highs of this many bars before it
+TP_BREAK_MAX_AGE_SEC = env("TP_BREAK_MAX_AGE_SEC", 900, int)  # a breakout bar that closed longer ago than this is not sent
 MIN_AVG_VOL = env("MIN_AVG_VOL", 0, int)  # pre/post-market universe: 3-month avg volume floor (0 = none, 2026-12-03)
 MIN_EXT_VOLUME = env("MIN_EXT_VOLUME", 50_000, int)  # pre-market volume floor (only if Yahoo reports it)
 MIN_BARS = 60
@@ -1422,11 +1425,17 @@ def tp_message(sym, info, lv, price):
 
 def check_tp(state, movers_all):
     """Watch = stocks whose 10-minute and 60-minute Pivots at yesterday's close were within TP_NEAR_PCT % of each
-    other; alert once per day when such a stock is up TP_MIN_CHANGE % or more.  Only movers need to be looked up."""
+    other; once per day when such a stock is up TP_MIN_CHANGE % or more, put it on the breakout list (TP_BREAK) or
+    alert right away.  Only movers need to be looked up."""
     sent = state.setdefault("tp_sent", [])
+    watching = state.setdefault("br_watch", {})
     levels = state.setdefault("tp_levels", {})
     now = datetime.now(ET)
-    cands = [m for m in movers_all if m["sym"] not in sent and (m.get("chg") or 0) >= TP_MIN_CHANGE and m.get("price")]
+    if TP_BREAK:
+        for s in sent:                                  # already messaged earlier today: watch those for a breakout too
+            watching.setdefault(s, {"since": now.isoformat(), "name": state.get("watch", {}).get(s, {}).get("name", "")})
+    done = watching if TP_BREAK else sent
+    cands = [m for m in movers_all if m["sym"] not in done and (m.get("chg") or 0) >= TP_MIN_CHANGE and m.get("price")]
     if not cands:
         return
     need = [m["sym"] for m in cands if m["sym"] not in levels]
@@ -1445,10 +1454,81 @@ def check_tp(state, movers_all):
         if m["price"] < lv["close"] * (1 + TP_MIN_CHANGE / 100):
             continue
         if (max(lv["p10"], lv["p60"]) / min(lv["p10"], lv["p60"]) - 1) * 100 <= TP_NEAR_PCT:
-            sent.append(s)                              # recorded first: a send problem must not cause a repeat storm
             n_hit += 1
+            if TP_BREAK:
+                watching[s] = {"since": now.isoformat(), "name": m.get("name") or ""}
+                continue
+            sent.append(s)                              # recorded first: a send problem must not cause a repeat storm
             send(tp_message(s, m, lv, m["price"]))
-    log(f"10m/60m Pivot check: candidates {len(cands)}, alerts {n_hit}")
+    log(f"10m/60m Pivot check: candidates {len(cands)}, {'added to breakout watch' if TP_BREAK else 'alerts'} {n_hit}")
+
+
+def break_state(d, since, now):
+    """d = 5-minute bars (index in ET).  The first fresh, completed 10-minute bar of today (from 04:00 ET) that ended
+    after `since` and closed above the highest high of the TP_BREAK_BARS 10-minute bars before it, as
+    (bar end, close, level), else None.  A 10-minute slot without trades does not exist."""
+    d = d[(d.index >= now.replace(hour=4, minute=0, second=0, microsecond=0)) & (d.index <= now)]
+    if d.empty:
+        return None
+    g = d.groupby(d.index.floor("10min"))
+    high, close = g["High"].max(), g["Close"].last()
+    level = high.shift(1).rolling(TP_BREAK_BARS).max()
+    for t, c, lv in zip(close.index, close, level):
+        end = t + timedelta(minutes=10)
+        if end <= since or end + timedelta(seconds=60) > now:    # 60 s for the last 5-minute bar to arrive
+            continue
+        if (now - end).total_seconds() <= TP_BREAK_MAX_AGE_SEC and c > lv:
+            return end, float(c), float(lv)
+    return None
+
+
+def break_message(sym, ent, close, level, base):
+    day = f" · 당일 {(close / base - 1) * 100:+.1f}%" if base else ""
+    return (f"⚡ <b>{sym}</b> 10분봉 {TP_BREAK_BARS}봉 돌파{day}\n"
+            f"💵 <b>${fmt_px(close)}</b> · 돌파선 <b>${fmt_px(level)}</b>\n{ent.get('name') or ''}\n{link(sym)}")
+
+
+def check_break(state):
+    """Alert once per day when a watched ⚡ stock closes a 10-minute bar above the highs of the bars before it."""
+    now = datetime.now(ET)
+    if market_phase() == "overnight" or now.minute % 10 < 1:        # Yahoo has no overnight bars
+        return
+    watching = state.get("br_watch") or {}
+    sent = state.setdefault("br_sent", [])
+    slots = state.setdefault("br_slot", {})
+    # bars only close every 10 minutes: read at 1 minute past and once more from 3 minutes past (late data)
+    key = f"{now:%d %H} {now.minute // 10} {now.minute % 10 >= 3}"
+    syms = [s for s in watching if s not in sent and slots.get(s) != key]
+    if not syms:
+        return
+    n_hit = n_data = 0
+    for k in range(0, len(syms), 40):
+        chunk = syms[k : k + 40]
+        raw = yf.download(chunk, period="5d", interval="5m", prepost=True, group_by="ticker",
+                          auto_adjust=False, threads=False, progress=False)
+        if raw is None or raw.empty:
+            continue
+        for s in chunk:
+            if not isinstance(raw.columns, pd.MultiIndex):
+                d = raw
+            elif s in set(raw.columns.get_level_values(0)):
+                d = raw[s]
+            else:
+                continue
+            d = d.dropna(subset=["Close"])
+            if d.empty:
+                continue
+            d = d.copy()
+            d.index = d.index.tz_convert(ET)
+            n_data += 1
+            slots[s] = key
+            hit = break_state(d, datetime.fromisoformat(watching[s]["since"]), datetime.now(ET))
+            if hit:
+                sent.append(s)                              # recorded first: a send problem must not cause a repeat storm
+                n_hit += 1
+                base = (state.get("tp_levels", {}).get(s) or {}).get("close")
+                send(break_message(s, watching[s], hit[1], hit[2], base))
+    log(f"10m breakout check: watching {len(watching)}, read {len(syms)}, data for {n_data}, alerts {n_hit}")
 
 
 TICKER_RE = re.compile(r"^\$?([A-Za-z]{1,5}(?:[.\-][A-Za-z]{1,2})?)$")
@@ -1705,6 +1785,11 @@ def cycle(state):
             check_tp(state, movers_all)
         except Exception as e:                  # never let this check stop the main alerts
             log(f"10m/60m Pivot check failed: {e!r}")
+        if TP_BREAK:
+            try:
+                check_break(state)
+            except Exception as e:              # never let this check stop the main alerts
+                log(f"10m breakout check failed: {e!r}")
     if PB_ALERTS:
         try:
             check_pb(state, movers_all)
